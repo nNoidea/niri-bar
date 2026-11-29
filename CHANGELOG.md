@@ -6,6 +6,11 @@ Sections use two categories (omitting whichever has no entries, and omitting int
 - **New**: new features and noticeable user-facing improvements (such as lower memory usage or faster performance).
 - **Maintenance**: bug fixes, dependency updates, and internal hardening.
 
+## 0.5.7
+
+### Maintenance
+- Updated Rust dependencies, including `gtk4-layer-shell` 0.9.0, `zbus` 6.5.0, `toml` 1.2.3, and compatible transitive crates.
+
 ## 0.5.6
 
 ### New
