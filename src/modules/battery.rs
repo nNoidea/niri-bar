@@ -3,11 +3,9 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::{resolve_level, BatteryConfig};
-use crate::modules::{
-    dbus_get_property, spawn_dbus_poller, spawn_dbus_trigger, system_bus, BarModule, DbusPollSpec, ModuleCore,
-    ModuleState,
-};
+use crate::config::{resolve_level, AppConfig, BatteryConfig};
+use crate::dbus::{dbus_get_property, spawn_dbus_trigger, system_bus};
+use crate::modules::{spawn_dbus_poller, BarModule, DbusPollSpec, ModuleCore, ModuleState};
 
 const UPOWER_DEST: &str = "org.freedesktop.UPower";
 const UPOWER_DISPLAY_DEV: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
@@ -26,20 +24,18 @@ impl BatteryModule {
     pub fn new(config: BatteryConfig) -> Self {
         let core = ModuleCore::new();
         let cfg = config.clone();
-        // Fast non-blocking sysfs seed at construction so `current_state` has
-        // real data immediately without blocking startup on UPower D-Bus I/O.
-        let (initial, _) = Self::read_battery_sysfs();
-        let last: Arc<Mutex<Option<(u8, String, bool)>>> = Arc::new(Mutex::new(initial.clone()));
+        // Start empty without blocking GTK main thread; `spawn_dbus_poller`
+        // immediately runs `first_pass` off-thread on the Tokio runtime.
+        let last: Arc<Mutex<Option<(u8, String, bool)>>> = Arc::new(Mutex::new(None));
 
         spawn_dbus_poller(
             core.clone(),
-            initial,
             Arc::clone(&last),
             DbusPollSpec {
                 tag: "battery",
                 base_interval: Duration::from_secs(10),
                 max_interval: Duration::from_secs(60),
-                fast_poll_on_notify: false,
+                fast_poll: None,
                 degraded_msg: "Power sources unreadable; backing off",
                 degraded_is_warn: true,
                 is_transitional: |_| false,
@@ -111,7 +107,14 @@ impl BatteryModule {
         let percentage = Self::round_upower_percentage(f64::try_from(pct_v?).ok()?);
         let state_u32 = u32::try_from(state_v?).ok()?;
         let status = Self::parse_upower_state(state_u32).to_string();
-        let plugged = Self::determine_plugged_in(&status);
+        let plugged = if let Some(p) = Self::status_implies_plugged(&status) {
+            p
+        } else {
+            let st_clone = status.clone();
+            crate::runtime::spawn_blocking(move || Self::determine_plugged_in(&st_clone))
+                .await
+                .unwrap_or(false)
+        };
 
         Some((percentage, status, plugged))
     }
@@ -125,7 +128,9 @@ impl BatteryModule {
             return (Some(upower_bat), true);
         }
 
-        let (sys_opt, present) = Self::read_battery_sysfs();
+        let (sys_opt, present) = crate::runtime::spawn_blocking(Self::read_battery_sysfs)
+            .await
+            .unwrap_or((None, false));
         if !present {
             return (None, true);
         }
@@ -237,7 +242,6 @@ impl BatteryModule {
         };
 
         ModuleState {
-            icon: None,
             text: Some(formatted),
             tooltip: Some(tooltip),
             css_classes,
@@ -251,7 +255,6 @@ impl BatteryModule {
     }
     fn no_battery_state() -> ModuleState {
         ModuleState {
-            icon: None,
             text: None,
             tooltip: Some("No battery".into()),
             css_classes: vec!["no-battery".to_string()],
@@ -259,9 +262,19 @@ impl BatteryModule {
     }
 }
 
+impl Drop for BatteryModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
+    }
+}
+
 impl BarModule for BatteryModule {
     fn name(&self) -> &'static str {
         "battery"
+    }
+
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.battery
     }
 
     fn current_state(&self, orientation: Orientation) -> ModuleState {

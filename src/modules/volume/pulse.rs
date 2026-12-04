@@ -43,9 +43,14 @@ impl PulseSession {
             default_channels: 2,
         };
 
-        let cookie = pulseaudio::cookie_path_from_env()
-            .and_then(|p| std::fs::read(p).ok())
-            .unwrap_or_default();
+        let cookie = match pulseaudio::cookie_path_from_env() {
+            Some(p) => crate::runtime::spawn_blocking(move || std::fs::read(p))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
 
         let auth = protocol::AuthParams {
             version: protocol::MAX_VERSION,

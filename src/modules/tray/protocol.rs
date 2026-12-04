@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 
 use super::types::{MenuItem, ToggleType, TrayIconPixmap, TrayTooltip};
-use crate::modules::{dbus_variant_bool, dbus_variant_i32, dbus_variant_str};
+use crate::dbus::{dbus_variant_bool, dbus_variant_i32, dbus_variant_str};
 use crate::util::truncate_str;
 
 pub fn parse_item_address(service: &str, sender_opt: Option<&str>) -> (String, String, String) {
@@ -323,19 +323,19 @@ mod tests {
 
     #[test]
     fn test_parse_item_address() {
-        // Path only (Steam)
-        let (bus, path, key) = parse_item_address("/org/ayatana/NotificationItem/steam", Some(":1.6300"));
+        // Path only
+        let (bus, path, key) = parse_item_address("/org/ayatana/NotificationItem/exampleapp", Some(":1.6300"));
         assert_eq!(bus, ":1.6300");
-        assert_eq!(path, "/org/ayatana/NotificationItem/steam");
-        assert_eq!(key, ":1.6300/org/ayatana/NotificationItem/steam");
+        assert_eq!(path, "/org/ayatana/NotificationItem/exampleapp");
+        assert_eq!(key, ":1.6300/org/ayatana/NotificationItem/exampleapp");
 
-        // Combined destination & path (JetBrains Toolbox)
+        // Combined destination & path
         let (bus, path, key) = parse_item_address(":1.5215/StatusNotifierItem", None);
         assert_eq!(bus, ":1.5215");
         assert_eq!(path, "/StatusNotifierItem");
         assert_eq!(key, ":1.5215/StatusNotifierItem");
 
-        // Service name only (OBS)
+        // Service name only
         let (bus, path, key) = parse_item_address("org.kde.StatusNotifierItem-71505-1", None);
         assert_eq!(bus, "org.kde.StatusNotifierItem-71505-1");
         assert_eq!(path, "/StatusNotifierItem");

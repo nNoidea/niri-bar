@@ -372,13 +372,17 @@ impl TrayWidget {
 
         let top_weak = toplevel_opt.as_ref().map(|t| t.downgrade());
         if let Some(ref top) = toplevel_opt {
-            top.set_keyboard_mode(KeyboardMode::OnDemand);
+            if top.is_layer_window() {
+                top.set_keyboard_mode(KeyboardMode::OnDemand);
+            }
         }
 
         popover.connect_closed(move |p| {
             if let Some(ref tw) = top_weak {
                 if let Some(w) = tw.upgrade() {
-                    w.set_keyboard_mode(KeyboardMode::None);
+                    if w.is_layer_window() {
+                        w.set_keyboard_mode(KeyboardMode::None);
+                    }
                 }
             }
             let p_clone = p.clone();
@@ -557,22 +561,22 @@ mod tests {
     fn test_compute_tooltip() {
         // Both title and description present and distinct
         let tt = TrayTooltip {
-            title: "Dropbox".to_string(),
+            title: "CloudSync".to_string(),
             description: "Up to date".to_string(),
         };
         assert_eq!(
-            TrayWidget::compute_tooltip(Some("Dropbox App"), Some(&tt)),
-            Some("Dropbox: Up to date".to_string())
+            TrayWidget::compute_tooltip(Some("CloudSync App"), Some(&tt)),
+            Some("CloudSync: Up to date".to_string())
         );
 
         // Same title and description
         let tt_same = TrayTooltip {
-            title: "Steam".to_string(),
-            description: "Steam".to_string(),
+            title: "GameHub".to_string(),
+            description: "GameHub".to_string(),
         };
         assert_eq!(
-            TrayWidget::compute_tooltip(Some("Steam"), Some(&tt_same)),
-            Some("Steam".to_string())
+            TrayWidget::compute_tooltip(Some("GameHub"), Some(&tt_same)),
+            Some("GameHub".to_string())
         );
 
         // Only description
@@ -587,8 +591,8 @@ mod tests {
 
         // Only title fallback
         assert_eq!(
-            TrayWidget::compute_tooltip(Some("Obsidian"), None),
-            Some("Obsidian".to_string())
+            TrayWidget::compute_tooltip(Some("NotesApp"), None),
+            Some("NotesApp".to_string())
         );
 
         // None
@@ -617,26 +621,10 @@ mod tests {
     }
 
     #[test]
-    fn test_tray_popover_and_default_css_do_not_double_card_background() {
-        let default_css = include_str!("../../../resources/style.default.css");
-        assert!(
-            default_css.contains("popover.tray-menu > contents"),
-            "style.default.css must style `popover.tray-menu > contents` as the single card container"
-        );
-        assert!(
-            default_css.contains("popover.tray-menu,\npopover.tray-menu.background,\npopover.tray-menu:backdrop {\n    background: transparent;"),
-            "style.default.css must explicitly reset outer `popover.tray-menu` to transparent so it is not rendered inside a second card"
-        );
-        assert!(
-            !default_css.contains("popover.tray-menu,\npopover.tray-menu contents"),
-            "style.default.css must not apply the card background/border to both outer `popover.tray-menu` and inner `contents`"
-        );
-    }
-
-    #[test]
     fn test_tray_popover_toggle_behavior() {
         crate::util::run_gtk_test(|| {
             let win = Window::new();
+            assert!(!win.is_layer_window());
             let btn = Button::new();
             win.set_child(Some(&btn));
             win.present();

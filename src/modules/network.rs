@@ -4,11 +4,9 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::{resolve_mode, NetworkConfig};
-use crate::modules::{
-    dbus_get_property, spawn_dbus_poller, spawn_dbus_trigger, system_bus, BarModule, DbusPollSpec, ModuleCore,
-    ModuleState,
-};
+use crate::config::{resolve_mode, AppConfig, NetworkConfig};
+use crate::dbus::{dbus_get_property, dbus_variant_str_or_path, spawn_dbus_trigger, system_bus};
+use crate::modules::{spawn_dbus_poller, BarModule, DbusPollSpec, ModuleCore, ModuleState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetworkType {
@@ -27,7 +25,7 @@ pub struct NetworkModule {
 
 /// Extract a string or object path from a `Properties.Get` reply variant.
 pub(crate) fn variant_to_string(v: &zbus::OwnedVariant) -> Option<String> {
-    crate::modules::dbus_variant_str_or_path(v.deref())
+    dbus_variant_str_or_path(v.deref())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
@@ -38,7 +36,7 @@ pub(crate) fn variant_to_objpath_list(v: &zbus::OwnedVariant) -> Option<Vec<Stri
             zbus::Variant::Array(arr) => {
                 let mut list = Vec::new();
                 for item in arr.iter() {
-                    if let Some(s) = crate::modules::dbus_variant_str_or_path(item) {
+                    if let Some(s) = dbus_variant_str_or_path(item) {
                         // Skip the null path "/" used by NM for "no primary connection".
                         if s != "/" && !s.is_empty() {
                             list.push(s.to_string());
@@ -94,20 +92,16 @@ impl NetworkModule {
     pub fn new(config: NetworkConfig) -> Self {
         let core = ModuleCore::new();
         let cfg = config.clone();
-        // Fast non-blocking sysfs/procfs seed at construction so `current_state`
-        // has real data immediately without blocking startup on NM D-Bus I/O.
-        let (initial, _) = Self::read_network_state_sysfs();
-        let last: Arc<Mutex<(NetworkType, Option<String>)>> = Arc::new(Mutex::new(initial.clone()));
+        let last: Arc<Mutex<(NetworkType, Option<String>)>> = Arc::new(Mutex::new((NetworkType::Disconnected, None)));
 
         spawn_dbus_poller(
             core.clone(),
-            initial,
             Arc::clone(&last),
             DbusPollSpec {
                 tag: "network",
                 base_interval: Duration::from_secs(3),
                 max_interval: Duration::from_secs(30),
-                fast_poll_on_notify: false,
+                fast_poll: None,
                 degraded_msg: "No usable source (NM down, /sys unreadable); backing off",
                 degraded_is_warn: true,
                 is_transitional: |_| false,
@@ -158,11 +152,13 @@ impl NetworkModule {
         Fp: FnMut() -> FutP,
         Fa: FnMut() -> FutA,
         Ft: FnMut(String) -> FutT,
-        FutP: std::future::Future<Output = Option<String>>,
+        FutP: std::future::Future<Output = Option<Option<String>>>,
         FutA: std::future::Future<Output = Option<Vec<String>>>,
         FutT: std::future::Future<Output = (String, String)>,
     {
-        let primary = get_primary().await.filter(|p| !p.is_empty() && p != "/");
+        // `None` means the D-Bus call itself failed/timed out (NM down): abort immediately
+        // instead of executing a second failing `ActiveConnections` round-trip.
+        let primary = get_primary().await?.filter(|p| !p.is_empty() && p != "/");
         if let Some(ref path) = primary {
             let (conn_type, id) = get_type_and_id(path.clone()).await;
             let (ntype, ssid) = Self::parse_nm_connection_type_and_id(&conn_type, &id);
@@ -190,14 +186,17 @@ impl NetworkModule {
     async fn read_network_state_dbus() -> Option<(NetworkType, Option<String>)> {
         let conn = system_bus().await?;
         Self::resolve_nm_connections_with(
-            || {
-                get_dbus_property_string(
+            || async {
+                let inner = dbus_get_property(
                     &conn,
                     "org.freedesktop.NetworkManager",
                     "/org/freedesktop/NetworkManager",
                     "org.freedesktop.NetworkManager",
                     "PrimaryConnection",
                 )
+                .await?;
+                let val = variant_to_string(&inner).filter(|p| p != "/");
+                Some(val)
             },
             || {
                 get_dbus_property_objpath_list(
@@ -241,37 +240,55 @@ impl NetworkModule {
         }
     }
 
-    fn get_active_default_interface() -> Option<String> {
-        let mut best_iface: Option<(String, u32)> = None;
-
-        // 1. Check IPv4 default routes in /proc/net/route
-        if let Ok(content) = fs::read_to_string("/proc/net/route") {
-            for line in content.lines().skip(1) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 7 && parts[1] == "00000000" {
-                    if let (Ok(flags), Ok(metric)) = (u32::from_str_radix(parts[3], 16), parts[6].parse::<u32>()) {
-                        Self::update_best_route(&mut best_iface, parts[0], flags, metric);
-                    }
+    pub(crate) fn parse_proc_net_route_v4(content: &str, best: &mut Option<(String, u32)>) {
+        for line in content.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let (Some(iface), Some(dest), _, Some(flags_s), _, _, Some(metric_s)) = (
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+            ) else {
+                continue;
+            };
+            if dest == "00000000" {
+                if let (Ok(flags), Ok(metric)) = (u32::from_str_radix(flags_s, 16), metric_s.parse::<u32>()) {
+                    Self::update_best_route(best, iface, flags, metric);
                 }
             }
+        }
+    }
+
+    pub(crate) fn parse_proc_net_route_v6(content: &str, best: &mut Option<(String, u32)>) {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 10 && parts[0].chars().all(|c| c == '0') && parts[1] == "00" && parts[9] != "lo" {
+                if let (Ok(flags), Ok(metric)) = (u32::from_str_radix(parts[8], 16), u32::from_str_radix(parts[5], 16))
+                {
+                    Self::update_best_route(best, parts[9], flags, metric);
+                }
+            }
+        }
+    }
+
+    fn get_active_default_interface(readable: &mut bool) -> Option<String> {
+        let mut best_iface: Option<(String, u32)> = None;
+
+        if let Ok(content) = fs::read_to_string("/proc/net/route") {
+            *readable = true;
+            Self::parse_proc_net_route_v4(&content, &mut best_iface);
         }
 
         if let Some((iface, _)) = best_iface {
             return Some(iface);
         }
 
-        // 2. Check IPv6 default routes in /proc/net/ipv6_route
         if let Ok(content) = fs::read_to_string("/proc/net/ipv6_route") {
-            for line in content.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 10 && parts[0].chars().all(|c| c == '0') && parts[1] == "00" && parts[9] != "lo" {
-                    if let (Ok(flags), Ok(metric)) =
-                        (u32::from_str_radix(parts[8], 16), u32::from_str_radix(parts[5], 16))
-                    {
-                        Self::update_best_route(&mut best_iface, parts[9], flags, metric);
-                    }
-                }
-            }
+            *readable = true;
+            Self::parse_proc_net_route_v6(&content, &mut best_iface);
         }
 
         best_iface.map(|(iface, _)| iface)
@@ -286,31 +303,32 @@ impl NetworkModule {
             return (state, true);
         }
 
-        Self::read_network_state_sysfs()
+        crate::runtime::spawn_blocking(Self::read_network_state_sysfs)
+            .await
+            .unwrap_or(((NetworkType::Disconnected, None), false))
     }
 
     fn read_network_state_sysfs() -> ((NetworkType, Option<String>), bool) {
-        // D-Bus path failed; sysfs fallbacks below are first-class.
-        let sys_readable = fs::read_dir("/sys/class/net").is_ok()
-            || fs::read_to_string("/proc/net/route").is_ok()
-            || fs::read_to_string("/proc/net/ipv6_route").is_ok();
+        // D-Bus path failed; sysfs/procfs fallbacks read each source once while tracking health.
+        let mut sys_readable = false;
 
         // 1. Fallback: Determine the interface actively being used by the system for default routing
-        if let Some(iface) = Self::get_active_default_interface() {
-            if is_virtual_interface(&iface) {
-                // e.g. docker/veth/wg default routes: not physical link state.
-            } else if iface.starts_with("wl") || fs::metadata(format!("/sys/class/net/{iface}/wireless")).is_ok() {
-                return ((NetworkType::Wifi, None), true);
-            } else if iface.starts_with("en")
-                || iface.starts_with("eth")
-                || fs::metadata(format!("/sys/class/net/{iface}/device")).is_ok()
-            {
-                return ((NetworkType::Ethernet, None), true);
+        if let Some(iface) = Self::get_active_default_interface(&mut sys_readable) {
+            if !is_virtual_interface(&iface) {
+                if iface.starts_with("wl") || fs::metadata(format!("/sys/class/net/{iface}/wireless")).is_ok() {
+                    return ((NetworkType::Wifi, None), true);
+                } else if iface.starts_with("en")
+                    || iface.starts_with("eth")
+                    || fs::metadata(format!("/sys/class/net/{iface}/device")).is_ok()
+                {
+                    return ((NetworkType::Ethernet, None), true);
+                }
             }
         }
 
         // 2. Fallback: If no default route is found, check interfaces with operstate "up"
         if let Ok(entries) = fs::read_dir("/sys/class/net") {
+            sys_readable = true;
             let mut eth_up = false;
             let mut wifi_up = false;
 
@@ -322,12 +340,8 @@ impl NetworkModule {
                     continue;
                 }
 
-                let operstate = fs::read_to_string(entry.path().join("operstate"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-
-                if operstate == "up" {
+                let operstate = fs::read_to_string(entry.path().join("operstate")).unwrap_or_default();
+                if operstate.trim() == "up" {
                     if name_str.starts_with("en") || name_str.starts_with("eth") {
                         eth_up = true;
                     } else if name_str.starts_with("wl") {
@@ -375,7 +389,6 @@ impl NetworkModule {
         let formatted = resolve_mode(&config.modes, mode_key, &placeholder_refs);
 
         ModuleState {
-            icon: None,
             text: Some(formatted),
             tooltip: Some(default_tooltip),
             css_classes,
@@ -383,9 +396,19 @@ impl NetworkModule {
     }
 }
 
+impl Drop for NetworkModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
+    }
+}
+
 impl BarModule for NetworkModule {
     fn name(&self) -> &'static str {
         "network"
+    }
+
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.network
     }
 
     fn current_state(&self, orientation: Orientation) -> ModuleState {
@@ -532,7 +555,7 @@ mod tests {
             // Case 1: PrimaryConnection is a VPN ("wireguard"), ActiveConnections has VPN + WiFi -> falls through to WiFi
             let queried_actives = Cell::new(false);
             let res = NetworkModule::resolve_nm_connections_with(
-                || async { Some("/org/freedesktop/NM/Active/vpn1".to_string()) },
+                || async { Some(Some("/org/freedesktop/NM/Active/vpn1".to_string())) },
                 || {
                     queried_actives.set(true);
                     async {
@@ -562,7 +585,7 @@ mod tests {
             // Case 2: PrimaryConnection is already WiFi -> ActiveConnections not queried
             let queried_actives2 = Cell::new(false);
             let res2 = NetworkModule::resolve_nm_connections_with(
-                || async { Some("/org/freedesktop/NM/Active/wifi2".to_string()) },
+                || async { Some(Some("/org/freedesktop/NM/Active/wifi2".to_string())) },
                 || {
                     queried_actives2.set(true);
                     async { None }
@@ -575,6 +598,43 @@ mod tests {
                 "should skip ActiveConnections when PrimaryConnection resolved"
             );
             assert_eq!(res2, Some((NetworkType::Wifi, Some("WorkNet".to_string()))));
+
+            // Case 3: PrimaryConnection D-Bus call fails (None) -> skip ActiveConnections immediately
+            let queried_actives3 = Cell::new(false);
+            let res3 = NetworkModule::resolve_nm_connections_with(
+                || async { None },
+                || {
+                    queried_actives3.set(true);
+                    async { None }
+                },
+                |_| async move { (String::new(), String::new()) },
+            )
+            .await;
+            assert!(
+                !queried_actives3.get(),
+                "must skip ActiveConnections when NM D-Bus fails"
+            );
+            assert_eq!(res3, None);
         });
+    }
+
+    #[test]
+    fn test_parse_proc_net_route_v4_and_v6() {
+        let v4 = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask
+docker0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000
+enp3s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000
+wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000
+";
+        let mut best_v4 = None;
+        NetworkModule::parse_proc_net_route_v4(v4, &mut best_v4);
+        assert_eq!(best_v4, Some(("enp3s0".to_string(), 100)));
+
+        let v6 = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000000 00000000 00000003 wlan0
+";
+        let mut best_v6 = None;
+        NetworkModule::parse_proc_net_route_v6(v6, &mut best_v6);
+        assert_eq!(best_v6, Some(("wlan0".to_string(), 100)));
     }
 }

@@ -12,7 +12,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     match m.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
-            crate::logger::emit("WARN", "sync", "mutex was poisoned; recovering and continuing");
+            log_warn!("sync", "mutex was poisoned; recovering and continuing");
             poisoned.into_inner()
         }
     }
@@ -275,6 +275,38 @@ where
 
     if let Err(panic_payload) = reply_rx.recv().expect("gtk-test-main dropped reply channel") {
         std::panic::resume_unwind(panic_payload);
+    }
+}
+
+/// Shared RAII temporary directory for hermetic unit tests.
+#[cfg(test)]
+pub(crate) struct TestTempDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestTempDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("niri_bar_test_{prefix}_{pid}_{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestTempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

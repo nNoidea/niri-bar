@@ -165,8 +165,7 @@ pub fn reconcile_monitors(
     }
 
     if !to_destroy.is_empty() {
-        niri.drag.cancel_active();
-        crate::niri::drag::reset_all_cursors_and_overlay(None);
+        crate::niri::drag::cancel_and_cleanup_drag(&niri.drag, None);
     }
     for win in to_destroy {
         // Deferred safe teardown: `close()` via idle so we don't tear down
@@ -205,6 +204,10 @@ pub fn reconcile_monitors(
         }
     }
 
+    if !new_bars.is_empty() {
+        crate::niri::drag::cancel_and_cleanup_drag(&niri.drag, None);
+    }
+
     // 4. Update existing bars first, then attach new bars (which already reconciled in BarWindow::new)
     match bars.try_borrow_mut() {
         Ok(mut list) => {
@@ -238,6 +241,7 @@ pub fn do_reconcile(ctx: &ReconcileCtx) {
         (Ok(cfg), Ok(mods), Ok(tray), Ok(err)) => (cfg.clone(), mods.clone(), tray.clone(), err.clone()),
         _ => {
             log_warn!("monitor", "Reconcile contended; rescheduling");
+            let _ = ctx.gate.finish_run();
             let next = ctx.clone();
             glib::idle_add_local_once(move || {
                 do_reconcile(&next);
@@ -283,46 +287,28 @@ pub fn connect_monitor_and_sleep_signals(
     niri: &Arc<NiriService>,
     schedule_reconcile: &Rc<dyn Fn()>,
 ) {
-    // System Sleep & Wakeup Listener (logind DBus via zbus)
+    // System Sleep & Wakeup Listener (shared logind DBus hub)
     {
-        let (wake_tx, wake_rx) = async_channel::unbounded::<bool>();
-        crate::runtime::spawn(async move {
-            use futures_util::StreamExt;
-            let Some(conn) = crate::modules::system_bus().await else {
-                return;
-            };
-            let Ok(rule) = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender("org.freedesktop.login1")
-                .interface("org.freedesktop.login1.Manager")
-                .member("PrepareForSleep")
-                .path("/org/freedesktop/login1")
-                .build()
-            else {
-                return;
-            };
-            let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &conn, None).await else {
-                return;
-            };
-            while let Some(Ok(msg)) = stream.next().await {
-                if let Ok(entering_sleep) = msg.body().deserialize::<bool>() {
-                    if wake_tx.send(entering_sleep).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-
+        let mut sleep_rx = crate::dbus::subscribe_prepare_for_sleep();
         let sched_wake = Rc::clone(schedule_reconcile);
         let niri_wake = Arc::clone(niri);
         glib::MainContext::default().spawn_local(async move {
-            while let Ok(entering_sleep) = wake_rx.recv().await {
-                if entering_sleep {
-                    log_info!("power", "System is entering sleep / suspend...");
-                } else {
-                    log_info!("power", "System resumed from sleep / wake up! Reconciling displays...");
-                    niri_wake.refresh_outputs_async();
-                    sched_wake();
+            loop {
+                match sleep_rx.recv().await {
+                    Ok(true) => {
+                        log_info!("power", "System is entering sleep / suspend...");
+                    }
+                    Ok(false) => {
+                        log_info!("power", "System resumed from sleep / wake up! Reconciling displays...");
+                        niri_wake.refresh_outputs_async();
+                        sched_wake();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        log_info!("power", "System resumed from sleep / wake up! Reconciling displays...");
+                        niri_wake.refresh_outputs_async();
+                        sched_wake();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });

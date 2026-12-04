@@ -329,9 +329,7 @@ mod tests {
     #[test]
     fn test_open_log_file_at_sets_0600_and_refuses_symlink() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("niri_bar_logger_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::util::TestTempDir::new("logger");
 
         let log_path = dir.join("niri-bar.log");
         let file = open_log_file_at(&log_path).expect("log file must open");
@@ -347,7 +345,5 @@ mod tests {
             open_log_file_at(&link_path).is_none(),
             "Symlink log target must be refused"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

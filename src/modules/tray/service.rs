@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
 use zbus::fdo::DBusProxy;
 use zbus::object_server::SignalEmitter;
 use zbus::{interface, Connection};
 
-use crate::modules::DbusSubscriptions;
+use crate::dbus::DbusSubscriptions;
+use crate::runtime::StopSignal;
 
 use super::item_client::{handle_activate_request, process_and_track_item};
 use super::protocol::parse_item_address;
@@ -21,8 +23,7 @@ pub struct TrayService {
     subscribers: Arc<Mutex<Vec<async_channel::Sender<TrayEvent>>>>,
     act_tx: mpsc::Sender<ActivateRequest>,
     items: Arc<Mutex<TrayItemMap>>,
-    stopped: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
+    stop: StopSignal,
 }
 
 #[derive(Clone)]
@@ -32,16 +33,37 @@ struct SessionState {
     registered_items: Arc<Mutex<HashSet<String>>>,
     item_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     probe_sem: Arc<Semaphore>,
-    stopped: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
+    stop: StopSignal,
 }
 
 impl SessionState {
     fn disconnected_keys(&self, name: &str, old_owner: &str) -> Vec<String> {
-        let items = crate::util::lock(&self.items);
-        let registered_items = crate::util::lock(&self.registered_items);
-        let task_keys: Vec<String> = crate::util::lock(&self.item_tasks).keys().cloned().collect();
-        collect_disconnected_keys(&items, &registered_items, &task_keys, name, old_owner)
+        let mut keys = std::collections::BTreeSet::new();
+        {
+            let items = crate::util::lock(&self.items);
+            for (k, (item, _)) in items.iter() {
+                if belongs_to_disconnected_owner(&item.bus_name, k, name, old_owner) {
+                    keys.insert(k.clone());
+                }
+            }
+        }
+        {
+            let registered_items = crate::util::lock(&self.registered_items);
+            for k in registered_items.iter() {
+                if belongs_to_disconnected_owner("", k, name, old_owner) {
+                    keys.insert(k.clone());
+                }
+            }
+        }
+        {
+            let item_tasks = crate::util::lock(&self.item_tasks);
+            for k in item_tasks.keys() {
+                if belongs_to_disconnected_owner("", k, name, old_owner) {
+                    keys.insert(k.clone());
+                }
+            }
+        }
+        keys.into_iter().collect()
     }
 
     fn remove_item(&self, key: &str) {
@@ -83,8 +105,7 @@ impl TrayService {
         let (act_tx, mut act_rx) = mpsc::channel::<ActivateRequest>(128);
         let items = Arc::new(Mutex::new(HashMap::new()));
         let subscribers: Arc<Mutex<Vec<async_channel::Sender<TrayEvent>>>> = Arc::new(Mutex::new(Vec::new()));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop_notify = Arc::new(Notify::new());
+        let stop = StopSignal::new();
 
         let state = SessionState {
             items: Arc::clone(&items),
@@ -92,13 +113,12 @@ impl TrayService {
             registered_items: Arc::new(Mutex::new(HashSet::new())),
             item_tasks: Arc::new(Mutex::new(HashMap::new())),
             probe_sem: Arc::new(Semaphore::new(8)),
-            stopped: Arc::clone(&stopped),
-            stop_notify: Arc::clone(&stop_notify),
+            stop: stop.clone(),
         };
 
         crate::runtime::spawn(async move {
             let mut backoff_secs: u64 = 1;
-            while !state.stopped.load(Ordering::Acquire) {
+            while !state.stop.is_stopped() {
                 let session_started = std::time::Instant::now();
                 let session_result = run_tray_session(&state, &mut act_rx).await;
                 state.abort_item_tasks();
@@ -111,15 +131,10 @@ impl TrayService {
                 let sleep = tokio::time::sleep(Duration::from_secs(sleep_secs));
                 tokio::pin!(sleep);
                 loop {
-                    let notified = state.stop_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if state.stopped.load(Ordering::Acquire) {
-                        return;
-                    }
                     tokio::select! {
-                        _ = notified => return,
-                        _ = &mut sleep => break,
+                        biased;
+                        () = state.stop.wait() => return,
+                        () = &mut sleep => break,
                         maybe_req = act_rx.recv() => {
                             if maybe_req.is_none() {
                                 return;
@@ -135,19 +150,18 @@ impl TrayService {
             subscribers,
             act_tx,
             items,
-            stopped,
-            stop_notify,
+            stop,
         }
     }
 
     pub fn shutdown(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.stop_notify.notify_waiters();
+        self.stop.stop();
+        crate::util::lock(&self.subscribers).clear();
     }
 
     pub(super) fn broadcast(subscribers: &Arc<Mutex<Vec<async_channel::Sender<TrayEvent>>>>, ev: TrayEvent) {
         let mut subs = crate::util::lock(subscribers);
-        subs.retain(|tx| tx.try_send(ev.clone()).is_ok() || !tx.is_closed());
+        subs.retain(|tx| tx.try_send(ev.clone()).is_ok());
     }
 
     pub fn subscribe(&self) -> (async_channel::Receiver<TrayEvent>, Vec<TrayItemSnapshot>) {
@@ -190,14 +204,13 @@ impl TrayService {
             subscribers: Arc::new(Mutex::new(Vec::new())),
             act_tx,
             items: Arc::new(Mutex::new(HashMap::new())),
-            stopped: Arc::new(AtomicBool::new(false)),
-            stop_notify: Arc::new(Notify::new()),
+            stop: StopSignal::new(),
         }
     }
 
     #[cfg(test)]
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.stop.is_stopped()
     }
 
     #[cfg(test)]
@@ -294,7 +307,7 @@ impl StatusNotifierWatcher {
 /// One live session-bus connection: watcher, probes, NameOwnerChanged.
 /// Returns `None` on clean shutdown or `Some(reason)` when the session was lost.
 async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<ActivateRequest>) -> Option<String> {
-    if state.stopped.load(Ordering::Acquire) {
+    if state.stop.is_stopped() {
         return None;
     }
 
@@ -372,14 +385,9 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
 
     use futures_util::StreamExt;
     loop {
-        let notified = state.stop_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if state.stopped.load(Ordering::Acquire) {
-            return None;
-        }
         tokio::select! {
-            _ = notified => {
+            biased;
+            () = state.stop.wait() => {
                 return None;
             }
             Some((bus_name, object_path, key)) = reg_item_rx.recv() => {
@@ -646,6 +654,7 @@ pub fn has_registered_item_for_bus(reg_items: &HashSet<String>, service: &str, u
 
 /// Collect all keys across `items`, in-flight `registered_items`, and
 /// `item_task_keys` owned by a disconnected D-Bus client (`name` / `old_owner`).
+#[cfg(test)]
 pub fn collect_disconnected_keys(
     items: &TrayItemMap,
     registered_items: &HashSet<String>,
@@ -747,17 +756,17 @@ mod tests {
         assert!(!is_probe_candidate("org.freedesktop.StatusNotifierWatcher"));
         assert!(!is_probe_candidate("org.kde.StatusNotifierItem-123-1"));
         assert!(is_probe_candidate(":1.6300"));
-        assert!(is_probe_candidate("org.mozilla.firefox"));
+        assert!(is_probe_candidate("org.example.Browser"));
     }
 
     #[test]
     fn test_parse_ayatana_children() {
-        let xml = "<node>\n<node name=\"steam\"/>\n<node name=\"\"/>\n<node name=\"vlc\"/>\n</node>";
+        let xml = "<node>\n<node name=\"gameapp\"/>\n<node name=\"\"/>\n<node name=\"player\"/>\n</node>";
         assert_eq!(
             parse_ayatana_children(xml),
             vec![
-                "/org/ayatana/NotificationItem/steam".to_string(),
-                "/org/ayatana/NotificationItem/vlc".to_string(),
+                "/org/ayatana/NotificationItem/gameapp".to_string(),
+                "/org/ayatana/NotificationItem/player".to_string(),
             ]
         );
         assert!(parse_ayatana_children("<node></node>").is_empty());
@@ -768,59 +777,59 @@ mod tests {
         let base = candidate_sni_paths(&[]);
         assert_eq!(base.len(), 3);
         assert_eq!(base[0], "/StatusNotifierItem");
-        let extended = candidate_sni_paths(&["/org/ayatana/NotificationItem/vlc".to_string()]);
+        let extended = candidate_sni_paths(&["/org/ayatana/NotificationItem/player".to_string()]);
         assert_eq!(extended.len(), 4);
-        assert_eq!(extended[3], "/org/ayatana/NotificationItem/vlc");
+        assert_eq!(extended[3], "/org/ayatana/NotificationItem/player");
     }
 
     #[test]
     fn test_belongs_to_disconnected_owner() {
         // Well-known name match.
         assert!(belongs_to_disconnected_owner(
-            "spotify",
-            "spotify/StatusNotifierItem",
-            "spotify",
+            "musicapp",
+            "musicapp/StatusNotifierItem",
+            "musicapp",
             ":1.50"
         ));
         // Unique (old owner) match.
         assert!(belongs_to_disconnected_owner(
             ":1.50",
             ":1.50/StatusNotifierItem",
-            "spotify",
+            "musicapp",
             ":1.50"
         ));
         // Key prefix match (registered under the unique name).
         assert!(belongs_to_disconnected_owner(
             ":1.99",
             ":1.50/MenuBar",
-            "spotify",
+            "musicapp",
             ":1.50"
         ));
         // Unrelated item survives.
         assert!(!belongs_to_disconnected_owner(
-            "vlc",
-            "vlc/StatusNotifierItem",
-            "spotify",
+            "player",
+            "player/StatusNotifierItem",
+            "musicapp",
             ":1.50"
         ));
         assert!(!belongs_to_disconnected_owner(
             ":1.60",
             ":1.60/StatusNotifierItem",
-            "spotify",
+            "musicapp",
             ":1.50"
         ));
         // Numeric suffix collision (e.g. `:1.6` or `:1.61` disconnecting
-        // when `:1.616/org/ayatana/NotificationItem/steam` or `:1.636/StatusNotifierItem`
+        // when `:1.616/org/ayatana/NotificationItem/gameapp` or `:1.636/StatusNotifierItem`
         // is registered) must NOT match!
         assert!(!belongs_to_disconnected_owner(
             ":1.616",
-            ":1.616/org/ayatana/NotificationItem/steam",
+            ":1.616/org/ayatana/NotificationItem/gameapp",
             ":1.6",
             ":1.6"
         ));
         assert!(!belongs_to_disconnected_owner(
             ":1.616",
-            ":1.616/org/ayatana/NotificationItem/steam",
+            ":1.616/org/ayatana/NotificationItem/gameapp",
             ":1.61",
             ":1.61"
         ));

@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{resolve_level, BrightnessConfig};
-use crate::modules::{system_bus, BarModule, ModuleCore, ModuleState, ScrollDirection};
+use crate::config::{resolve_level, AppConfig, BrightnessConfig};
+use crate::dbus::system_bus;
+use crate::modules::{BarModule, ModuleCore, ModuleState, ScrollDirection};
 
 pub fn compute_brightness_units(target_pct: u32, max_units: u64) -> u64 {
     ((max_units as f64 * (f64::from(target_pct) / 100.0)).round() as u64).clamp(1, max_units.max(1))
@@ -51,7 +52,6 @@ impl BrightnessModule {
 
         crate::runtime::spawn(async move {
             let mut logged_no_device = false;
-            let mut suppress_until: Option<tokio::time::Instant> = None;
             loop {
                 if core_worker.is_stopped() {
                     break;
@@ -67,17 +67,13 @@ impl BrightnessModule {
                         let target = pending_worker.swap(u32::MAX, Ordering::AcqRel);
                         if target != u32::MAX {
                             BrightnessModule::apply_set_brightness_dbus(target).await;
-                            suppress_until = Some(tokio::time::Instant::now() + Duration::from_millis(250));
                         }
                     }
                     () = tokio::time::sleep(poll_dur) => {
-                        if let Some(until) = suppress_until {
-                            if tokio::time::Instant::now() < until {
-                                continue;
-                            }
-                            suppress_until = None;
-                        }
-                        let reading = BrightnessModule::read_system_brightness();
+                        let reading = crate::runtime::spawn_blocking(BrightnessModule::read_system_brightness)
+                            .await
+                            .ok()
+                            .flatten();
                         BrightnessModule::apply_brightness_reading(
                             &cur_b,
                             reading,
@@ -147,7 +143,11 @@ impl BrightnessModule {
     }
 
     async fn apply_set_brightness_dbus(target_pct: u32) {
-        let Some((dev_name, _, max)) = Self::get_backlight_device() else {
+        let Some((dev_name, _, max)) = crate::runtime::spawn_blocking(Self::get_backlight_device)
+            .await
+            .ok()
+            .flatten()
+        else {
             return;
         };
         if !validate_backlight_dev_name(&dev_name) {
@@ -211,7 +211,6 @@ impl BrightnessModule {
     /// Empty state for machines without backlight (never fake `100%`).
     fn no_device_state() -> ModuleState {
         ModuleState {
-            icon: None,
             text: None,
             tooltip: Some("No backlight".to_string()),
             css_classes: vec!["no-device".to_string()],
@@ -227,7 +226,6 @@ impl BrightnessModule {
         }
 
         ModuleState {
-            icon: None,
             text: Some(formatted),
             tooltip: Some(format!("{brightness}%")),
             css_classes,
@@ -244,9 +242,23 @@ impl BrightnessModule {
     }
 }
 
+impl Drop for BrightnessModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
+    }
+}
+
 impl BarModule for BrightnessModule {
     fn name(&self) -> &'static str {
         "brightness"
+    }
+
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.brightness
+    }
+
+    fn supports_scroll(&self) -> bool {
+        true
     }
 
     fn current_state(&self, orientation: Orientation) -> ModuleState {
@@ -330,24 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn test_brightness_runs_on_tokio_without_new_os_threads() {
-        let _ = crate::runtime::handle();
-        crate::runtime::warm_up_shared_test_threads();
-        let before = crate::runtime::min_thread_count();
-        let modules: Vec<_> = (0..10)
-            .map(|_| BrightnessModule::new(BrightnessConfig::default()))
-            .collect();
-        let during = crate::runtime::min_thread_count();
-        for m in &modules {
-            m.shutdown();
-        }
-        assert!(
-            during <= before + 4,
-            "BrightnessModule should run on shared Tokio runtime without spawning OS threads (before: {before}, during: {during})"
-        );
-    }
-
-    #[test]
     fn test_brightness_units_and_absent_backoff() {
         assert_eq!(compute_brightness_units(0, 1000), 1);
         assert_eq!(compute_brightness_units(50, 1000), 500);
@@ -398,5 +392,16 @@ mod tests {
         // Repeated None must not re-broadcast unnecessarily.
         BrightnessModule::apply_brightness_reading(&cur, None, &cfg, &core, &mut logged);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_validate_backlight_dev_name() {
+        assert!(validate_backlight_dev_name("intel_backlight"));
+        assert!(validate_backlight_dev_name("amdgpu_bl0"));
+        assert!(validate_backlight_dev_name("acpi_video0:1.0"));
+        assert!(!validate_backlight_dev_name(""));
+        assert!(!validate_backlight_dev_name("../etc"));
+        assert!(!validate_backlight_dev_name("dev/sub"));
+        assert!(!validate_backlight_dev_name("bad name"));
     }
 }

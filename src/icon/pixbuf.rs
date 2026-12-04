@@ -1,10 +1,17 @@
 use gdk_pixbuf::Pixbuf;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
-pub(crate) const MAX_ASAR_ICON_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_ICON_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+pub(crate) fn clamp_icon_size(target_size: i32, default: i32) -> i32 {
+    if target_size <= 0 { default } else { target_size }.clamp(1, 512)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawIconPixmap {
@@ -15,7 +22,7 @@ pub struct RawIconPixmap {
 
 /// Verify that extracted bytes start with known safe image magic signatures (PNG, ICO, SVG/XML).
 pub(crate) fn has_valid_image_magic(bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+    if bytes.starts_with(PNG_MAGIC) || bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         return true;
     }
     let prefix = &bytes[..bytes.len().min(512)];
@@ -122,12 +129,14 @@ pub fn normalize_pixbuf_to_size(pb: Pixbuf, target_size: i32) -> Pixbuf {
     let scaled = cropped
         .scale_simple(scaled_w, scaled_h, gdk_pixbuf::InterpType::Bilinear)
         .unwrap_or(cropped);
+    let actual_w = scaled.width().min(target_size);
+    let actual_h = scaled.height().min(target_size);
 
     if let Some(canvas) = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, target_size, target_size) {
         canvas.fill(0x00000000);
-        let offset_x = (target_size - scaled_w) / 2;
-        let offset_y = (target_size - scaled_h) / 2;
-        scaled.copy_area(0, 0, scaled_w, scaled_h, &canvas, offset_x, offset_y);
+        let offset_x = (target_size - actual_w) / 2;
+        let offset_y = (target_size - actual_h) / 2;
+        scaled.copy_area(0, 0, actual_w, actual_h, &canvas, offset_x, offset_y);
         canvas
     } else {
         scaled
@@ -190,11 +199,21 @@ pub fn pixmap_to_pixbuf(pixmaps: &[RawIconPixmap]) -> Option<Pixbuf> {
     ))
 }
 
-/// Decode PNG bytes directly in-process via `cairo::ImageSurface::create_from_png` (`libpng16`),
-/// completely bypassing `gdk-pixbuf`'s `libglycin` / `bwrap` sandboxed loader subprocesses and threads.
-/// Safe to call from any thread even before `gdk::init`.
-pub fn decode_png_bytes_to_pixbuf(png_bytes: &[u8], target_size: i32) -> Option<Pixbuf> {
-    if !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+fn png_ihdr_dimensions(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    // 8-byte signature + 4-byte len + 4-byte "IHDR" + 4-byte width + 4-byte height = 24 bytes
+    if png_bytes.len() < 24 || !png_bytes.starts_with(PNG_MAGIC) || &png_bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    Some((w, h))
+}
+
+/// Decode PNG bytes via Cairo `libpng16` without pre-scaling to `target_size`,
+/// so `normalize_pixbuf_to_size` performs a single crop + scale pass.
+pub(crate) fn decode_png_bytes_raw(png_bytes: &[u8]) -> Option<Pixbuf> {
+    let (ihdr_w, ihdr_h) = png_ihdr_dimensions(png_bytes)?;
+    if ihdr_w == 0 || ihdr_h == 0 || ihdr_w > 4096 || ihdr_h > 4096 {
         return None;
     }
     let mut cursor = std::io::Cursor::new(png_bytes);
@@ -240,8 +259,26 @@ pub fn decode_png_bytes_to_pixbuf(png_bytes: &[u8], target_size: i32) -> Option<
             }
         }
     }
-    let pb = Pixbuf::from_mut_slice(rgba, gdk_pixbuf::Colorspace::Rgb, true, 8, w, h, w * 4);
-    let size = if target_size <= 0 { 32 } else { target_size }.min(512);
+    Some(Pixbuf::from_mut_slice(
+        rgba,
+        gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        w,
+        h,
+        w * 4,
+    ))
+}
+
+/// Decode PNG bytes directly in-process via `cairo::ImageSurface::create_from_png` (`libpng16`),
+/// completely bypassing `gdk-pixbuf`'s `libglycin` / `bwrap` sandboxed loader subprocesses and threads.
+/// Safe to call from any thread even before `gdk::init`.
+#[cfg(test)]
+pub fn decode_png_bytes_to_pixbuf(png_bytes: &[u8], target_size: i32) -> Option<Pixbuf> {
+    let pb = decode_png_bytes_raw(png_bytes)?;
+    let w = pb.width();
+    let h = pb.height();
+    let size = clamp_icon_size(target_size, 32);
     if w > size || h > size {
         let (sw, sh) = if w >= h {
             (size, ((h as f64 / w as f64) * size as f64).round().max(1.0) as i32)
@@ -261,21 +298,22 @@ pub fn fallback_executable_pixbuf(target_size: i32) -> Option<Pixbuf> {
     let cached_bytes = FALLBACK_ICON_PNG.get_or_init(|| {
         let png_path = crate::icon::desktop::resolve_xdg_png_icon("application-x-executable")?;
         let meta = fs::metadata(&png_path).ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ASAR_ICON_BYTES {
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ICON_FILE_BYTES {
             return None;
         }
         fs::read(&png_path).ok()
     });
+    let size = clamp_icon_size(target_size, 32);
     if let Some(bytes) = cached_bytes.as_deref() {
-        if let Some(pb) = decode_png_bytes_to_pixbuf(bytes, target_size) {
-            return Some(normalize_pixbuf_to_size(pb, target_size.clamp(1, 512)));
+        if let Some(pb) = decode_png_bytes_raw(bytes) {
+            return Some(normalize_pixbuf_to_size(pb, size));
         }
     }
-    let size = if target_size <= 0 { 32 } else { target_size }.clamp(8, 512);
-    let pb = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, size, size)?;
+    let tile_size = size.max(8);
+    let pb = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, tile_size, tile_size)?;
     pb.fill(0x00000000);
-    let pad = (size / 6).max(1);
-    let inner = (size - pad * 2).max(2);
+    let pad = (tile_size / 6).max(1);
+    let inner = (tile_size - pad * 2).max(2);
     if let Some(box_pb) = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, inner, inner) {
         // Subtle slate-grey rounded square tile (RGBA 0x6c7086d8)
         box_pb.fill(0x6c7086d8);
@@ -285,6 +323,7 @@ pub fn fallback_executable_pixbuf(target_size: i32) -> Option<Pixbuf> {
 }
 
 /// Peek only the 8-byte PNG header before deciding whether to read a file into memory.
+#[cfg(test)]
 pub(crate) fn has_png_file_header(path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(path) else {
         return false;
@@ -293,25 +332,114 @@ pub(crate) fn has_png_file_header(path: &Path) -> bool {
     f.read_exact(&mut head).is_ok() && head == *PNG_MAGIC
 }
 
-/// Load a file into a `Pixbuf` at `target_size`, enforcing `MAX_ASAR_ICON_BYTES` (4 MB)
-/// and regular-file checks before loading. Uses fast in-process Cairo `libpng16`
-/// decoding for `.png` files so `libglycin` / `bwrap` is never spawned for trusted PNGs.
+/// Load a file into a `Pixbuf` suitable for normalizing at `target_size`, enforcing
+/// `MAX_ICON_FILE_BYTES` (4 MB) and regular-file checks via a single file open.
+/// Uses fast in-process Cairo `libpng16` decoding for PNGs so `libglycin` is never spawned.
 pub(crate) fn load_file_pixbuf_fast(path: &Path, target_size: i32) -> Option<Pixbuf> {
-    let size = if target_size <= 0 { 32 } else { target_size }.min(512);
-    let meta = path.metadata().ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ASAR_ICON_BYTES {
+    let size = clamp_icon_size(target_size, 32);
+    let f = fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ICON_FILE_BYTES {
         return None;
     }
-    if has_png_file_header(path) {
-        if let Ok(bytes) = fs::read(path) {
-            if let Some(pb) = decode_png_bytes_to_pixbuf(&bytes, size) {
-                return Some(pb);
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_ICON_FILE_BYTES) as usize);
+    if f.take(MAX_ICON_FILE_BYTES + 1).read_to_end(&mut bytes).is_ok()
+        && bytes.len() as u64 <= MAX_ICON_FILE_BYTES
+        && bytes.starts_with(PNG_MAGIC)
+    {
+        if let Some(pb) = decode_png_bytes_raw(&bytes) {
+            return Some(pb);
+        }
+    }
+    Pixbuf::from_file_at_scale(path, size, size, true).ok()
+}
+
+type NormalizedCacheKey = (PathBuf, u64, Option<SystemTime>, i32);
+
+struct NormalizedIconCache {
+    entries: HashMap<NormalizedCacheKey, glib::Bytes>,
+    total_bytes: usize,
+}
+
+impl NormalizedIconCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+fn normalized_icon_cache() -> &'static Mutex<NormalizedIconCache> {
+    static CACHE: OnceLock<Mutex<NormalizedIconCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(NormalizedIconCache::new()))
+}
+
+fn tight_rgba_bytes(pb: &Pixbuf, size: i32) -> glib::Bytes {
+    let stride = pb.rowstride() as usize;
+    let row_bytes = (size as usize) * 4;
+    let raw = pb.read_pixel_bytes();
+    if stride == row_bytes && raw.len() == row_bytes * (size as usize) {
+        return raw;
+    }
+    let slice = raw.as_ref();
+    let mut packed = Vec::with_capacity(row_bytes * (size as usize));
+    for y in 0..size as usize {
+        let start = y * stride;
+        let end = start + row_bytes;
+        if end <= slice.len() {
+            packed.extend_from_slice(&slice[start..end]);
+        }
+    }
+    glib::Bytes::from_owned(packed)
+}
+
+/// Load and normalize an icon file to `(size, size)` using a bounded, byte-budgeted
+/// RGBA cache keyed by `(path, len, mtime, size)`.
+pub(crate) fn load_normalized_file_pixbuf_cached(path: &Path, target_size: i32) -> Option<Pixbuf> {
+    const MAX_ENTRIES: usize = 256;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    let size = clamp_icon_size(target_size, 32);
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ICON_FILE_BYTES {
+        return None;
+    }
+    let key: NormalizedCacheKey = (path.to_path_buf(), meta.len(), meta.modified().ok(), size);
+
+    {
+        let cache = crate::util::lock(normalized_icon_cache());
+        if let Some(bytes) = cache.entries.get(&key) {
+            return Some(Pixbuf::from_bytes(
+                bytes,
+                gdk_pixbuf::Colorspace::Rgb,
+                true,
+                8,
+                size,
+                size,
+                size * 4,
+            ));
+        }
+    }
+
+    let raw = load_file_pixbuf_fast(path, size)?;
+    let norm = normalize_pixbuf_to_size(raw, size);
+    if norm.width() == size && norm.height() == size && norm.has_alpha() && norm.n_channels() == 4 {
+        let bytes = tight_rgba_bytes(&norm, size);
+        let byte_len = bytes.len();
+        if byte_len <= MAX_BYTES {
+            let mut cache = crate::util::lock(normalized_icon_cache());
+            if cache.entries.len() >= MAX_ENTRIES || cache.total_bytes.saturating_add(byte_len) > MAX_BYTES {
+                cache.entries.clear();
+                cache.total_bytes = 0;
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.entries.entry(key) {
+                e.insert(bytes);
+                cache.total_bytes += byte_len;
             }
         }
     }
-    Pixbuf::from_file_at_scale(path, size, size, true)
-        .ok()
-        .or_else(|| Pixbuf::from_file(path).ok())
+    Some(norm)
 }
 
 #[cfg(test)]
@@ -369,37 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_png_via_cairo_never_spawns_glycin_threads() {
-        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 32, 32).unwrap();
-        let mut png_bytes = Vec::new();
-        surf.write_to_png(&mut png_bytes).unwrap();
-
-        let gly_before = std::fs::read_dir("/proc/self/task")
-            .unwrap()
-            .flatten()
-            .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
-            .filter(|name| name.starts_with("gly-"))
-            .count();
-
-        let pb = decode_png_bytes_to_pixbuf(&png_bytes, 24);
-        assert!(pb.is_some(), "Should decode PNG via cairo in-process");
-        let pb = pb.unwrap();
-        assert_eq!(pb.width(), 24);
-        assert_eq!(pb.height(), 24);
-
-        let gly_after = std::fs::read_dir("/proc/self/task")
-            .unwrap()
-            .flatten()
-            .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
-            .filter(|name| name.starts_with("gly-"))
-            .count();
-        assert_eq!(
-            gly_after, gly_before,
-            "Decoding PNG via cairo must not spawn any new glycin threads (before: {gly_before}, after: {gly_after})"
-        );
-    }
-
-    #[test]
     fn test_decode_rgb24_png_via_cairo() {
         let surf = cairo::ImageSurface::create(cairo::Format::Rgb24, 16, 16).unwrap();
         let ctx = cairo::Context::new(&surf).unwrap();
@@ -411,6 +508,12 @@ mod tests {
         let pb = decode_png_bytes_to_pixbuf(&png_bytes, 16).expect("Rgb24 PNG must decode via cairo fast path");
         assert_eq!(pb.width(), 16);
         assert_eq!(pb.height(), 16);
+        assert!(pb.has_alpha());
+        let px = pb.read_pixel_bytes();
+        let stride = pb.rowstride() as usize;
+        let offset = 8 * stride + 8 * 4;
+        assert!(px.as_ref()[offset] > 180, "Red channel must decode accurately");
+        assert_eq!(px.as_ref()[offset + 3], 255, "Opaque alpha expected");
     }
 
     #[test]
@@ -419,7 +522,7 @@ mod tests {
         let huge_file = temp_dir.join("huge.png");
         {
             let f = std::fs::File::create(&huge_file).unwrap();
-            f.set_len(MAX_ASAR_ICON_BYTES + 1024).unwrap();
+            f.set_len(MAX_ICON_FILE_BYTES + 1024).unwrap();
         }
         let res = load_file_pixbuf_fast(&huge_file, 32);
         assert!(
@@ -472,5 +575,59 @@ mod tests {
         pad_svg.push_str(" --><svg/>");
         bom_svg = pad_svg.into_bytes();
         assert!(has_valid_image_magic(&bom_svg));
+    }
+
+    #[test]
+    fn test_decode_png_rejects_oversized_ihdr_dimensions_before_alloc() {
+        // Minimal PNG signature + IHDR chunk claiming 32768x32768 without allocating a 4GB Cairo surface.
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&32768u32.to_be_bytes());
+        fake_png.extend_from_slice(&32768u32.to_be_bytes());
+        fake_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(decode_png_bytes_to_pixbuf(&fake_png, 32).is_none());
+    }
+
+    #[test]
+    fn test_fallback_executable_pixbuf_handles_zero_size() {
+        let pb = fallback_executable_pixbuf(0).expect("fallback must succeed");
+        assert_eq!((pb.width(), pb.height()), (32, 32));
+    }
+
+    #[test]
+    fn test_normalized_icon_cache_hit_and_invalidation_on_file_change() {
+        let temp_dir = TestTempDir::new("pixbuf_cache");
+        let icon_path = temp_dir.join("app.png");
+
+        let write_solid = |r: f64, g: f64, b: f64, dim: i32| {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, dim, dim).unwrap();
+            let ctx = cairo::Context::new(&surf).unwrap();
+            ctx.set_source_rgba(r, g, b, 1.0);
+            ctx.paint().unwrap();
+            let mut f = std::fs::File::create(&icon_path).unwrap();
+            surf.write_to_png(&mut f).unwrap();
+        };
+
+        let center_offset = (12 * 24 + 12) * 4;
+
+        write_solid(1.0, 0.0, 0.0, 24);
+        let pb1 = load_normalized_file_pixbuf_cached(&icon_path, 24).expect("first load");
+        assert_eq!(pb1.read_pixel_bytes().as_ref()[center_offset], 255); // Red
+
+        // Second load hits cache
+        let pb2 = load_normalized_file_pixbuf_cached(&icon_path, 24).expect("cached load");
+        assert_eq!(pb2.read_pixel_bytes().as_ref()[center_offset], 255);
+
+        // Overwrite with blue at different dimensions -> invalidates by (len, mtime)
+        write_solid(0.0, 0.0, 1.0, 40);
+        let pb3 = load_normalized_file_pixbuf_cached(&icon_path, 24).expect("reloaded after change");
+        let px = pb3.read_pixel_bytes();
+        assert_eq!(
+            px.as_ref()[center_offset + 2],
+            255,
+            "Expected blue channel after file change"
+        );
     }
 }

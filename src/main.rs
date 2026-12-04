@@ -12,6 +12,8 @@
 mod logger;
 mod bar;
 mod config;
+mod dbus;
+mod error_badge;
 mod hotreload;
 mod icon;
 mod layer_shell;
@@ -136,9 +138,8 @@ static SINGLE_INSTANCE_DBUS: std::sync::OnceLock<zbus::Connection> = std::sync::
 fn ensure_single_instance() -> bool {
     const NAME: &str = "org.nnoidea.niri-bar";
 
-    let (tx, rx) = async_channel::bounded(1);
-    crate::runtime::spawn(async move {
-        let res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let res = crate::runtime::handle().block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let conn = zbus::connection::Builder::session().build().await?;
             match conn
                 .request_name_with_flags(NAME, zbus::fdo::RequestNameFlags::DO_NOT_QUEUE)
@@ -149,18 +150,17 @@ fn ensure_single_instance() -> bool {
                 Err(e) => Err(e),
             }
         })
-        .await;
-        let _ = tx.send(res).await;
+        .await
     });
 
-    match rx.recv_blocking() {
-        Ok(Ok(Ok(Some(conn)))) => {
+    match res {
+        Ok(Ok(Some(conn))) => {
             // Keep the connection alive for the entire process lifetime so D-Bus
             // does not release the name when this function returns.
             let _ = SINGLE_INSTANCE_DBUS.set(conn);
             true
         }
-        Ok(Ok(Ok(None))) => {
+        Ok(Ok(None)) => {
             log_error!(
                 "startup",
                 "Another niri-bar instance already owns the session bus name; exiting to avoid duplicate bars and competing drag overlays."
@@ -395,181 +395,28 @@ mod tests {
     /// proves refusal directly. Skips only when the bus itself is broken.
     #[test]
     fn test_single_instance_refuses_when_owned() {
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
-        rt.block_on(async {
-            let conn = match zbus::connection::Builder::session().build().await {
-                Ok(c) => c,
-                Err(_) => return,
+        let owned = crate::runtime::handle().block_on(async {
+            let Ok(conn) = zbus::connection::Builder::session().build().await else {
+                return None;
             };
             match conn
                 .request_name_with_flags("org.nnoidea.niri-bar", zbus::fdo::RequestNameFlags::DO_NOT_QUEUE)
                 .await
             {
                 // We own it, or a live bar does: either way refusal must trigger.
-                Ok(_) | Err(zbus::Error::NameTaken) => assert!(!ensure_single_instance()),
-                Err(_) => (),
+                Ok(_) | Err(zbus::Error::NameTaken) => Some(conn),
+                Err(_) => None,
             }
         });
-    }
-
-    #[test]
-    fn test_packaging_and_docs_require_gtk4() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-
-        for spec_name in ["niri-bar.spec", "niri-bar-dev.spec"] {
-            let spec_path = root.join(spec_name);
-            let content =
-                std::fs::read_to_string(&spec_path).unwrap_or_else(|e| panic!("Failed to read {spec_name}: {e}"));
-            assert!(
-                content.contains("pkgconfig(gtk4)") && content.contains("pkgconfig(gtk4-layer-shell-0)"),
-                "{spec_name} must build-require pkgconfig(gtk4) and pkgconfig(gtk4-layer-shell-0)"
-            );
-            assert!(
-                content.contains("Requires:       gtk4") && content.contains("Requires:       gtk4-layer-shell"),
-                "{spec_name} must require gtk4 and gtk4-layer-shell"
-            );
-            assert!(
-                !content.contains("gtk3") && !content.contains("gtk+-3.0"),
-                "{spec_name} must not contain references to gtk3"
-            );
-            assert!(
-                !content.contains("pipewire-utils"),
-                "{spec_name} must not recommend obsolete pipewire-utils"
-            );
-            assert!(
-                content.contains("pipewire-pulseaudio"),
-                "{spec_name} must recommend native pipewire-pulseaudio"
-            );
+        if let Some(_conn) = owned {
+            assert!(!ensure_single_instance());
         }
-
-        let boxtest_path = root.join("scripts/boxtest.sh");
-        let boxtest = std::fs::read_to_string(&boxtest_path).expect("Failed to read scripts/boxtest.sh");
-        assert!(
-            boxtest.contains("libgtk-4-dev libgtk4-layer-shell-dev"),
-            "scripts/boxtest.sh must install GTK4 packages"
-        );
-        assert!(
-            !boxtest.contains("libgtk-3-dev"),
-            "scripts/boxtest.sh must not install libgtk-3-dev"
-        );
-        assert!(
-            !boxtest.contains("ubuntu:24.04"),
-            "scripts/boxtest.sh must not use ubuntu:24.04 as it lacks libgtk4-layer-shell-dev"
-        );
-        assert!(
-            boxtest.contains("IMAGE=\"${IMAGE:-ubuntu:26.04}\""),
-            "scripts/boxtest.sh must default to ubuntu:26.04 which natively packages GTK4 layer shell"
-        );
-        assert!(
-            !boxtest.contains("sudo -E"),
-            "scripts/boxtest.sh must not use 'sudo -E' for rustup as modern sudo ignores -E and drops CARGO_HOME"
-        );
-        assert!(
-            boxtest.contains("sudo mkdir -p /usr/local/cargo /usr/local/rustup"),
-            "scripts/boxtest.sh must pre-create /usr/local/cargo and /usr/local/rustup"
-        );
-
-        let readme_path = root.join("README.md");
-        let readme = std::fs::read_to_string(&readme_path).expect("Failed to read README.md");
-        assert!(
-            !readme.contains("gtk3") && !readme.contains("GTK3"),
-            "README.md must not reference GTK3"
-        );
-        assert!(
-            readme.contains("gtk4") && readme.contains("gtk4-layer-shell"),
-            "README.md must list gtk4 and gtk4-layer-shell in requirements"
-        );
-    }
-
-    #[test]
-    fn test_ci_workflows_target_ubuntu_26_04() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let workflows_dir = root.join(".github/workflows");
-
-        for workflow_name in ["dev.yml", "main.yml", "other.yml"] {
-            let workflow_path = workflows_dir.join(workflow_name);
-            let content = std::fs::read_to_string(&workflow_path)
-                .unwrap_or_else(|e| panic!("Failed to read {workflow_name}: {e}"));
-
-            // Must use ubuntu-26.04 runners so libgtk4-layer-shell-dev is natively available
-            assert!(
-                content.contains("runs-on: ubuntu-26.04"),
-                "{workflow_name} must specify runs-on: ubuntu-26.04"
-            );
-            assert!(
-                !content.contains("runs-on: ubuntu-latest"),
-                "{workflow_name} must not use ubuntu-latest as it can map to 24.04 lacking gtk4-layer-shell"
-            );
-            assert!(
-                !content.contains("archive.ubuntu.com/ubuntu/pool/universe/g/gtk4-layer-shell"),
-                "{workflow_name} should cleanly install native packages without manual deb fallbacks"
-            );
-            assert!(
-                content.contains("libgtk-4-dev libgtk4-layer-shell-dev"),
-                "{workflow_name} must install native libgtk-4-dev and libgtk4-layer-shell-dev"
-            );
-        }
-    }
-
-    #[test]
-    fn test_ci_workflows_bypass_azure_apt_mirror() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let workflows_dir = root.join(".github/workflows");
-
-        for workflow_name in ["dev.yml", "main.yml", "other.yml"] {
-            let workflow_path = workflows_dir.join(workflow_name);
-            let content = std::fs::read_to_string(&workflow_path)
-                .unwrap_or_else(|e| panic!("Failed to read {workflow_name}: {e}"));
-
-            // Must replace flaky Azure mirror with official Canonical archive.ubuntu.com
-            assert!(
-                content.contains("azure\\.archive\\.ubuntu\\.com") && content.contains("archive.ubuntu.com"),
-                "{workflow_name} must switch from azure.archive.ubuntu.com to official archive.ubuntu.com"
-            );
-            assert!(
-                content.contains("Acquire::http::Timeout"),
-                "{workflow_name} must configure apt timeouts to avoid hanging"
-            );
-        }
-    }
-
-    #[test]
-    fn test_no_include_str_on_gitignored_paths() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let src_dir = root.join("src");
-
-        fn check_dir(dir: &std::path::Path) {
-            for entry in std::fs::read_dir(dir).expect("read_dir failed") {
-                let entry = entry.expect("entry failed");
-                let path = entry.path();
-                if path.is_dir() {
-                    check_dir(&path);
-                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                    let content = std::fs::read_to_string(&path).expect("read failed");
-                    assert!(
-                        !content.contains("include_str!(\"../../../.config")
-                            && !content.contains("include_str!(\"../../.config")
-                            && !content.contains("include_str!(\"../.config")
-                            && !content.contains("include_str!(\".config"),
-                        "File {} must not use compile-time include_str! on gitignored .config path",
-                        path.display()
-                    );
-                }
-            }
-        }
-
-        check_dir(&src_dir);
     }
 
     #[test]
     fn test_check_config_and_css_in_isolated_dir() {
         crate::util::run_gtk_test(|| {
-            let tmp = std::env::temp_dir().join(format!("niri_check_cli_test_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&tmp);
-            std::fs::create_dir_all(&tmp).unwrap();
+            let tmp = crate::util::TestTempDir::new("check_cli");
 
             // Missing files fall back to embedded defaults -> valid
             assert!(check_config_and_css_in(&tmp));
@@ -608,8 +455,6 @@ mod tests {
                     "expected --check to fail on config warning: {bad_cfg}"
                 );
             }
-
-            let _ = std::fs::remove_dir_all(&tmp);
         });
     }
 }

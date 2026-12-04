@@ -56,22 +56,29 @@ async fn write_and_read_line<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::A
         .await
         .map_err(|e| format!("Failed to flush Niri socket: {e}"))?;
     line.clear();
-    reader
+    let n = reader
         .take(MAX_IPC_LINE)
         .read_line(line)
         .await
         .map_err(|e| format!("Failed to read {label} response from Niri socket: {e}"))?;
-    if line.len() >= MAX_IPC_LINE as usize {
+    if n == 0 {
+        return Err(format!("Unexpected EOF reading {label} response from Niri socket"));
+    }
+    if line.len() >= MAX_IPC_LINE as usize && !line.ends_with('\n') {
         return Err(format!("{label} response exceeds 8MB cap"));
     }
     Ok(())
 }
 
+async fn connect_niri_socket(socket_path: &str) -> Result<tokio::net::UnixStream, String> {
+    tokio::net::UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("Failed to connect to Niri socket at {socket_path}: {e}"))
+}
+
 pub(crate) async fn execute_actions_at(socket_path: &str, action_payloads: &[serde_json::Value]) -> Result<(), String> {
     tokio::time::timeout(IPC_TIMEOUT, async {
-        let mut stream = tokio::net::UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| format!("Failed to connect to Niri socket at {socket_path}: {e}"))?;
+        let mut stream = connect_niri_socket(socket_path).await?;
         let (rd, mut wr) = stream.split();
         let mut reader = tokio::io::BufReader::new(rd);
         let mut line = String::new();
@@ -131,9 +138,7 @@ pub(crate) async fn fetch_niri_resource_at<T: serde::de::DeserializeOwned>(
     resource_name: &str,
 ) -> Result<T, String> {
     let line = tokio::time::timeout(IPC_TIMEOUT, async {
-        let mut stream = tokio::net::UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| format!("Failed to connect to Niri socket at {socket_path}: {e}"))?;
+        let mut stream = connect_niri_socket(socket_path).await?;
         let (rd, mut wr) = stream.split();
         let mut reader = tokio::io::BufReader::new(rd);
         let mut line = String::new();
@@ -186,13 +191,9 @@ pub async fn fetch_workspaces() -> Result<Vec<WorkspaceInfo>, String> {
 }
 
 pub async fn open_event_stream() -> Result<tokio::io::BufReader<tokio::net::UnixStream>, String> {
-    use tokio::io::AsyncWriteExt;
-
     let socket_path = get_socket_path().ok_or_else(|| "NIRI_SOCKET environment variable not set".to_string())?;
     let stream = tokio::time::timeout(IPC_TIMEOUT, async {
-        let mut stream = tokio::net::UnixStream::connect(&socket_path)
-            .await
-            .map_err(|e| format!("Failed to connect to Niri socket at {}: {}", socket_path, e))?;
+        let mut stream = connect_niri_socket(&socket_path).await?;
 
         stream
             .write_all(b"\"EventStream\"\n")
@@ -302,16 +303,10 @@ mod tests {
     fn test_execute_actions_async_on_unix_socket() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let dir = std::env::temp_dir().join(format!("niri-bar-ipc-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::util::TestTempDir::new("ipc_exec");
         let sock_path = dir.join("niri.sock");
-        let _ = std::fs::remove_file(&sock_path);
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
+        crate::runtime::handle().block_on(async move {
             let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -340,23 +335,16 @@ mod tests {
             assert_eq!(received[0], "{\"Action\":{\"FocusWindow\":{\"id\":7}}}");
             assert_eq!(received[1], "{\"Action\":{\"MoveColumnToIndex\":{\"index\":3}}}");
         });
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_fetch_niri_resource_at_unix_socket() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let dir = std::env::temp_dir().join(format!("niri-bar-ipc-fetch-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::util::TestTempDir::new("ipc_fetch");
         let sock_path = dir.join("niri.sock");
-        let _ = std::fs::remove_file(&sock_path);
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
+        crate::runtime::handle().block_on(async move {
             let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -381,7 +369,6 @@ mod tests {
             assert_eq!(fetched.workspaces[0].id, 9);
             assert_eq!(server.await.unwrap(), "\"Workspaces\"");
         });
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -400,6 +387,28 @@ mod tests {
             let mut huge_reader = tokio::io::BufReader::new(std::io::Cursor::new(huge.into_bytes()));
             let res = read_event_line_bounded(&mut huge_reader, &mut line, 64).await;
             assert!(res.is_err(), "Event line exceeding max_bytes cap must return Err");
+        });
+    }
+
+    #[test]
+    fn test_write_and_read_line_detects_eof() {
+        crate::runtime::handle().block_on(async {
+            let (client, mut server) = tokio::net::UnixStream::pair().unwrap();
+            let server_task = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 32];
+                let _ = server.read(&mut buf).await;
+                let _ = server.shutdown().await;
+            });
+            let (rd, mut wr) = client.into_split();
+            let mut reader = tokio::io::BufReader::new(rd);
+            let mut line = String::new();
+            let res = write_and_read_line(&mut reader, &mut wr, b"\"Outputs\"\n", &mut line, "Outputs").await;
+            let _ = server_task.await;
+            assert!(
+                res.is_err() && res.unwrap_err().contains("EOF"),
+                "EOF from Niri socket must return Err mentioning EOF"
+            );
         });
     }
 }

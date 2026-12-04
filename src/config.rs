@@ -81,7 +81,7 @@ pub fn resolve_mode(modes: &HashMap<String, String>, mode: &str, placeholders: &
 /// Optional shell commands run on mouse clicks (via `sh -c`, so `&&`,
 /// pipes, `~` and env vars work). Set from the user's own `config.toml`;
 /// never from D-Bus/IPC data.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct ClickActions {
     #[serde(default)]
     pub on_click_left: Option<String>,
@@ -106,7 +106,7 @@ impl ClickActions {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct TaskbarConfig {
     pub enabled: bool,
@@ -128,7 +128,7 @@ impl Default for TaskbarConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
     pub icon_size: i32,
@@ -144,7 +144,7 @@ impl Default for TrayConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ModulesConfig {
     pub order: Vec<String>,
@@ -185,7 +185,7 @@ impl ModulesConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct VolumeConfig {
     pub step: u32,
@@ -229,7 +229,7 @@ impl Default for VolumeConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BluetoothConfig {
     pub modes: HashMap<String, String>,
@@ -246,7 +246,7 @@ impl Default for BluetoothConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
     pub modes: HashMap<String, String>,
@@ -263,7 +263,7 @@ impl Default for NetworkConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MemoryConfig {
     pub format: String,
@@ -280,7 +280,7 @@ impl Default for MemoryConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BrightnessConfig {
     pub step: u32,
@@ -299,7 +299,7 @@ impl Default for BrightnessConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BatteryConfig {
     pub warning_threshold: u8,
@@ -320,7 +320,7 @@ impl Default for BatteryConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ClockConfig {
     pub format_vertical: String,
@@ -339,7 +339,7 @@ impl Default for ClockConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct SpacerConfig {
     pub size: i32,
@@ -356,7 +356,7 @@ impl Default for SpacerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub position: BarPosition,
@@ -432,13 +432,9 @@ pub fn load_config_with_error_in(config_dir: &std::path::Path) -> (AppConfig, Op
 
     if !config_path.exists() {
         if let Err(e) = fs::create_dir_all(config_dir) {
-            crate::logger::emit("WARN", "config", &format!("Failed to create {config_dir:?}: {e}"));
+            log_warn!("config", "Failed to create {config_dir:?}: {e}");
         } else if let Err(e) = fs::write(&config_path, DEFAULT_CONFIG_TOML) {
-            crate::logger::emit(
-                "WARN",
-                "config",
-                &format!("Failed to write default {config_path:?}: {e}"),
-            );
+            log_warn!("config", "Failed to write default {config_path:?}: {e}");
         }
         return (AppConfig::default().validated(), None);
     }
@@ -447,7 +443,7 @@ pub fn load_config_with_error_in(config_dir: &std::path::Path) -> (AppConfig, Op
         Ok(c) => c,
         Err(e) => {
             let msg = format!("Failed to read {}: {e}", config_path.display());
-            crate::logger::emit("WARN", "config", &format!("{msg}. Falling back to default."));
+            log_warn!("config", "{msg}. Falling back to default.");
             return (AppConfig::default().validated(), Some(format!("Config error: {msg}")));
         }
     };
@@ -458,13 +454,10 @@ pub fn load_config_with_error_in(config_dir: &std::path::Path) -> (AppConfig, Op
             (cfg, warn_opt)
         }
         Err(err) => {
-            crate::logger::emit(
-                "WARN",
+            log_warn!(
                 "config",
-                &format!(
-                    "Failed to parse {}: {err}. Falling back to default.",
-                    config_path.display()
-                ),
+                "Failed to parse {}: {err}. Falling back to default.",
+                config_path.display()
             );
             (AppConfig::default().validated(), Some(err))
         }
@@ -493,7 +486,7 @@ pub fn reload_config_with_warnings() -> Result<(AppConfig, Vec<String>), String>
 }
 
 fn push_config_warning(warnings: &mut Vec<String>, msg: String) {
-    crate::logger::emit("WARN", "config", &msg);
+    log_warn!("config", "{msg}");
     warnings.push(msg);
 }
 
@@ -1171,16 +1164,11 @@ mod tests {
 
     #[test]
     fn test_load_config_with_error_uses_isolated_dir() {
-        // Must not touch the real ~/.config: exercise the dir-parameterized
-        // loader in a temp dir (no env mutation needed).
-        let tmp = std::env::temp_dir().join(format!("niri_cfg_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::util::TestTempDir::new("cfg");
         let dir = tmp.join("niri-bar");
         let (cfg, _err) = load_config_with_error_in(&dir);
         assert!(!cfg.modules.start_modules().is_empty());
-        // First launch writes defaults into the isolated dir only.
         assert!(dir.join("config.toml").exists());
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

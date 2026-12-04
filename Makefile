@@ -19,6 +19,7 @@ test:
 	cargo check --all-targets
 	cargo clippy --all-targets --all-features --locked -- -D warnings
 	cargo test --all-targets --all-features --locked
+	python3 -m unittest discover -s scripts
 boxtest:
 	./scripts/boxtest.sh
 

@@ -7,7 +7,7 @@ use zbus::Connection;
 use super::protocol::{parse_dbusmenu_tuple, parse_icon_pixmap_dbus_body, parse_tooltip};
 use super::service::TrayService;
 use super::types::{ActivateKind, ActivateRequest, TrayEvent, TrayItem, TrayItemMap, TrayMenu};
-use crate::modules::dbus_get_property;
+use crate::dbus::{dbus_get_property, dbus_variant_bool, dbus_variant_str_or_path};
 
 async fn try_sni_call<A: serde::Serialize + zbus::zvariant::DynamicType>(
     conn: &Connection,
@@ -207,12 +207,11 @@ async fn fetch_sni_icon_pixmap(
 }
 
 fn variant_str(opt: Option<&zbus::OwnedVariant>) -> Option<String> {
-    opt.and_then(|v| crate::modules::dbus_variant_str_or_path(v.deref()).map(str::to_string))
+    opt.and_then(|v| dbus_variant_str_or_path(v.deref()).map(str::to_string))
 }
 
 fn variant_is_menu(opt: Option<&zbus::OwnedVariant>) -> bool {
-    opt.and_then(|v| crate::modules::dbus_variant_bool(v.deref()))
-        .unwrap_or(false)
+    opt.and_then(|v| dbus_variant_bool(v.deref())).unwrap_or(false)
 }
 
 fn normalize_menu_path(opt: Option<&zbus::OwnedVariant>) -> Option<String> {
@@ -488,6 +487,24 @@ async fn sync_menu_stream_if_changed(
     }
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn replace(&mut self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(prev) = self.0.replace(handle) {
+            prev.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 pub(super) async fn process_and_track_item(
     conn: Connection,
     bus_name: String,
@@ -537,6 +554,8 @@ pub(super) async fn process_and_track_item(
     } else {
         None
     };
+
+    let mut menu_retry = AbortOnDrop(None);
 
     while let Some(ev) = next_from_three_streams(&mut stream_sni, &mut stream_props, &mut stream_menu).await {
         match ev {
@@ -602,13 +621,13 @@ pub(super) async fn process_and_track_item(
                                 *m = Some(fresh_menu);
                             }
                         } else {
-                            // Transient GetLayout failure: one delayed retry.
+                            // Transient GetLayout failure: one delayed tracked retry (aborted if item shuts down).
                             let conn_r = conn.clone();
                             let bus_r = bus_name.clone();
                             let path_r = m_path.clone();
                             let items_r = Arc::clone(&items_map);
                             let key_r = key.clone();
-                            tokio::spawn(async move {
+                            menu_retry.replace(crate::runtime::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(500)).await;
                                 if let Some(retry_menu) = fetch_menu_layout(&conn_r, &bus_r, &path_r).await {
                                     if let Some((_, m)) = crate::util::lock(&items_r).get_mut(&key_r) {
@@ -617,7 +636,7 @@ pub(super) async fn process_and_track_item(
                                 } else {
                                     log_debug!("tray", "Menu retry failed for {bus_r} {path_r}");
                                 }
-                            });
+                            }));
                         }
                     }
                 }

@@ -1,7 +1,8 @@
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -57,42 +58,38 @@ where
     handle().spawn_blocking(f)
 }
 
-/// Number of OS threads in the current process.
-#[cfg(test)]
-pub(crate) fn thread_count() -> usize {
-    std::fs::read_to_string("/proc/self/status")
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| line.strip_prefix("Threads:").and_then(|v| v.trim().parse().ok()))
-        .unwrap_or(0)
+/// Shared race-free shutdown flag + waiter primitive.
+#[derive(Clone, Default)]
+pub struct StopSignal {
+    inner: Arc<(AtomicBool, Notify)>,
 }
 
-/// Lowest OS-thread count observed across a short sampling window.
-///
-/// The test harness runs tests in parallel, so other tests can transiently
-/// create threads while a thread-count assertion is in progress. Sampling the
-/// minimum filters that noise out while still surfacing long-lived workers
-/// spawned by the code under test.
-#[cfg(test)]
-pub(crate) fn min_thread_count() -> usize {
-    (0..10)
-        .map(|_| {
-            let count = thread_count();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            count
-        })
-        .min()
-        .unwrap_or(0)
-}
+impl StopSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Initializes process-wide threads that the test suite creates lazily exactly
-/// once (the persistent GTK main-thread runner), so they are already part of
-/// the baseline instead of being mistaken for threads spawned by the code under
-/// test. Tests that assert on process-wide thread counts must call this before
-/// measuring.
-#[cfg(test)]
-pub(crate) fn warm_up_shared_test_threads() {
-    crate::util::run_gtk_test(|| {});
+    pub fn stop(&self) {
+        self.inner.0.store(true, Ordering::Release);
+        self.inner.1.notify_waiters();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.0.load(Ordering::Acquire)
+    }
+
+    /// Resolves as soon as [`Self::stop`] has been called, without losing wakeups
+    /// between checking `is_stopped` and parking.
+    pub async fn wait(&self) {
+        let notified = self.inner.1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        while !self.is_stopped() {
+            notified.as_mut().await;
+            notified.set(self.inner.1.notified());
+            notified.as_mut().enable();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,5 +139,31 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(name, "niri-bar-block");
+    }
+
+    #[test]
+    fn test_stop_signal_immediate_and_concurrent_wake() {
+        let already = StopSignal::new();
+        already.stop();
+        assert!(already.is_stopped());
+        handle().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), already.wait())
+                .await
+                .expect("wait on already-stopped StopSignal must return immediately");
+        });
+
+        let sig = StopSignal::new();
+        let sig_w = sig.clone();
+        handle().block_on(async move {
+            let waiter = tokio::spawn(async move {
+                sig_w.wait().await;
+            });
+            tokio::task::yield_now().await;
+            sig.stop();
+            tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+                .await
+                .expect("StopSignal::wait must wake promptly on stop()")
+                .unwrap();
+        });
     }
 }
