@@ -6,6 +6,19 @@ Sections use two categories (omitting whichever has no entries, and omitting int
 - **New**: new features and noticeable user-facing improvements (such as lower memory usage or faster performance).
 - **Maintenance**: bug fixes, dependency updates, and internal hardening.
 
+## 0.6.0
+
+### New
+- Faster, more responsive UI and icon loading: offloaded icon warming, `.desktop` indexing, and sysfs/proc reads off the GTK main thread and Tokio async worker, added bounded icon caches, and switched ASAR icon extraction to a single-pass streaming parser.
+- Incremental module hot-reloading: saving `config.toml` now preserves unchanged modules instead of restarting every module.
+- Cleaner startup and volume controls: volume stays hidden until the first real PulseAudio reading arrives (no placeholder `50% Speaker` flash), rapid volume scroll/mute actions are coalesced, and scroll handlers are only attached to modules that support scrolling.
+
+### Maintenance
+- Unified background cancellation (`StopSignal`), shared system D-Bus connection and sleep/resume notifications, and deterministic `Drop` cleanup across modules and services.
+- Hardened hot-reload, monitor, tray, and drag-and-drop stability: deferred bar teardown on reload, fixed contended monitor reconcile gating, simplified tray disconnect/retry handling, guarded layer-shell keyboard mode calls on non-layer windows, and unified drag state/cancellation with lighter cross-monitor preview widgets.
+- Modularized Niri state, output matching, taskbar viewport, drag-and-drop, error badge, and shared module widget architecture.
+- Updated Rust dependencies (`pin-project-lite` 0.2.19 replacing yanked 0.2.18, plus `gtk4-layer-shell` 0.9.0, `zbus` 6.5.0, and `toml` 1.2.3).
+
 ## 0.5.7
 
 ### Maintenance

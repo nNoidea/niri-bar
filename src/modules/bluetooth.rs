@@ -2,13 +2,14 @@ use gtk::Orientation;
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::{resolve_mode, BluetoothConfig};
+use crate::config::{resolve_mode, AppConfig, BluetoothConfig};
+use crate::dbus::{dbus_variant_bool, dbus_variant_str, spawn_dbus_trigger, system_bus};
 use crate::modules::{
-    run_shell_command_async, spawn_dbus_poller, spawn_dbus_trigger, system_bus, BarModule, DbusPollSpec, ModuleCore,
-    ModuleState, MouseButton,
+    run_shell_command_async, spawn_dbus_poller, BarModule, DbusPollSpec, ModuleCore, ModuleState, MouseButton,
 };
 
 pub(crate) type BluezManagedObjects =
@@ -28,7 +29,14 @@ pub struct BluetoothModule {
     /// Last known state. Updated by the background worker; `current_state`
     /// formats this cache so the GTK thread never does blocking BlueZ D-Bus I/O.
     last: Arc<Mutex<BluetoothState>>,
+    fast_poll: Arc<AtomicBool>,
     core: ModuleCore,
+}
+
+impl Drop for BluetoothModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
+    }
 }
 
 impl BluetoothModule {
@@ -43,17 +51,17 @@ impl BluetoothModule {
         } else {
             BluetoothState::Absent
         };
-        let last: Arc<Mutex<BluetoothState>> = Arc::new(Mutex::new(initial.clone()));
+        let last: Arc<Mutex<BluetoothState>> = Arc::new(Mutex::new(initial));
+        let fast_poll = Arc::new(AtomicBool::new(false));
 
         spawn_dbus_poller(
             core.clone(),
-            initial,
             Arc::clone(&last),
             DbusPollSpec {
                 tag: "bluetooth",
                 base_interval: Duration::from_secs(2),
                 max_interval: Duration::from_secs(30),
-                fast_poll_on_notify: true,
+                fast_poll: Some(Arc::clone(&fast_poll)),
                 degraded_msg: "No Bluetooth adapter found; hiding module",
                 degraded_is_warn: false,
                 is_transitional: |s| *s == BluetoothState::Loading,
@@ -63,7 +71,12 @@ impl BluetoothModule {
             move |state, orient| Self::format_state_with_config(&cfg, state, orient),
         );
 
-        Self { config, last, core }
+        Self {
+            config,
+            last,
+            fast_poll,
+            core,
+        }
     }
 
     /// Subscribe to BlueZ signals. Worker-owned: renewed periodically and
@@ -156,35 +169,25 @@ impl BluetoothModule {
         for (_, ifaces) in sorted {
             if let Some(props) = ifaces.get("org.bluez.Adapter1") {
                 adapter_found = true;
-                if let Some(v) = props.get("Powered") {
-                    if let zbus::Variant::Bool(b) = v.deref() {
-                        any_powered |= *b;
-                    }
+                if let Some(b) = props.get("Powered").and_then(|v| dbus_variant_bool(v.deref())) {
+                    any_powered |= b;
                 }
-                if let Some(v) = props.get("PowerState") {
-                    if let zbus::Variant::Str(s) = v.deref() {
-                        let st = s.as_str();
-                        if st.contains("enabling") || st.contains("disabling") {
-                            any_loading = true;
-                        }
+                if let Some(st) = props.get("PowerState").and_then(|v| dbus_variant_str(v.deref())) {
+                    if st.contains("enabling") || st.contains("disabling") {
+                        any_loading = true;
                     }
                 }
             }
             if let Some(props) = ifaces.get("org.bluez.Device1") {
                 let is_connected = props
                     .get("Connected")
-                    .and_then(|v| match v.deref() {
-                        zbus::Variant::Bool(b) => Some(*b),
-                        _ => None,
-                    })
+                    .and_then(|v| dbus_variant_bool(v.deref()))
                     .unwrap_or(false);
                 let dev_name = props
                     .get("Alias")
                     .or_else(|| props.get("Name"))
-                    .and_then(|v| match v.deref() {
-                        zbus::Variant::Str(s) => Some(s.as_str().to_string()),
-                        _ => None,
-                    })
+                    .and_then(|v| dbus_variant_str(v.deref()))
+                    .map(str::to_string)
                     .unwrap_or_default();
                 devices.push((dev_name, is_connected));
             }
@@ -235,7 +238,9 @@ impl BluetoothModule {
     /// the worker backs off and the toggle refuses to fire blind commands.
     /// An explicitly rfkill-blocked adapter is `Off` but healthy.
     pub async fn read_bluetooth_state_full() -> (BluetoothState, bool) {
-        let (rfkill_ok, unblocked) = Self::read_rfkill();
+        let (rfkill_ok, unblocked) = crate::runtime::spawn_blocking(Self::read_rfkill)
+            .await
+            .unwrap_or((false, true));
         if !unblocked {
             return (BluetoothState::Off, true);
         }
@@ -264,7 +269,7 @@ impl BluetoothModule {
         }
     }
 
-    fn toggle_bluetooth(core: ModuleCore) {
+    fn toggle_bluetooth(core: ModuleCore, fast_poll: Arc<AtomicBool>) {
         // Decide off-thread on the shared Tokio runtime.
         crate::runtime::spawn(async move {
             let (state, healthy) = Self::read_bluetooth_state_full().await;
@@ -273,9 +278,18 @@ impl BluetoothModule {
                 core.notify();
                 return;
             }
-            if let Some(cmd) = Self::toggle_command_for_state(&state) {
-                run_shell_command_async(&cmd).await;
-                core.notify_fast();
+            let cmd_opt = crate::runtime::spawn_blocking(move || Self::toggle_command_for_state(&state))
+                .await
+                .unwrap_or(None);
+            if let Some(cmd) = cmd_opt {
+                if tokio::time::timeout(Duration::from_secs(10), run_shell_command_async(&cmd))
+                    .await
+                    .is_err()
+                {
+                    log_warn!("bluetooth", "Bluetooth toggle command timed out");
+                }
+                fast_poll.store(true, Ordering::SeqCst);
+                core.notify();
             }
         });
     }
@@ -290,7 +304,6 @@ impl BluetoothModule {
         let (mode_key, tooltip, placeholders) = match state {
             BluetoothState::Absent => {
                 return ModuleState {
-                    icon: None,
                     text: None,
                     tooltip: Some("No Bluetooth adapter".to_string()),
                     css_classes: vec!["disabled".to_string(), "no-adapter".to_string()],
@@ -337,7 +350,6 @@ impl BluetoothModule {
         };
 
         ModuleState {
-            icon: None,
             text: Some(formatted),
             tooltip: Some(tooltip),
             css_classes,
@@ -350,6 +362,10 @@ impl BarModule for BluetoothModule {
         "bluetooth"
     }
 
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.bluetooth
+    }
+
     fn current_state(&self, orientation: Orientation) -> ModuleState {
         // Lock-only: background worker owns BlueZ freshness (see `new`).
         let state = crate::util::lock(&self.last).clone();
@@ -360,21 +376,25 @@ impl BarModule for BluetoothModule {
         &self.core
     }
 
-    fn subscribe(&self, orientation: Orientation) -> async_channel::Receiver<ModuleState> {
-        let rx = self.core.subscribe(orientation);
-        self.core.notify();
-        rx
+    fn click_commands(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+        self.config.click.commands()
     }
 
     fn handle_click(&self, button: MouseButton) {
         if self.config.click.try_run(button) {
             self.core.notify();
         } else if button == MouseButton::Left {
-            // Default toggle: emit Loading immediately for instant UI feedback, then toggle.
-            *crate::util::lock(&self.last) = BluetoothState::Loading;
+            {
+                let mut guard = crate::util::lock(&self.last);
+                if *guard == BluetoothState::Absent {
+                    log_debug!("bluetooth", "Toggle ignored: no adapter present");
+                    return;
+                }
+                *guard = BluetoothState::Loading;
+            }
             self.core
                 .broadcast(|orient| Self::format_state_with_config(&self.config, &BluetoothState::Loading, orient));
-            Self::toggle_bluetooth(self.core.clone());
+            Self::toggle_bluetooth(self.core.clone(), Arc::clone(&self.fast_poll));
         }
     }
 
@@ -498,11 +518,10 @@ mod tests {
     fn test_bluetooth_absent_state_formatting_hides() {
         let config = BluetoothConfig::default();
 
-        // Absent state always formats with None text and icon, hiding the widget completely
+        // Absent state always formats with None text, hiding the widget completely
         let state_hidden =
             BluetoothModule::format_state_with_config(&config, &BluetoothState::Absent, Orientation::Vertical);
         assert_eq!(state_hidden.text, None);
-        assert_eq!(state_hidden.icon, None);
         assert!(state_hidden.css_classes.contains(&"no-adapter".to_string()));
     }
 
@@ -534,7 +553,7 @@ mod tests {
         );
         dev_props.insert(
             "Alias".to_string(),
-            zbus::OwnedVariant::try_from(zbus::Variant::from("AirPods Pro")).unwrap(),
+            zbus::OwnedVariant::try_from(zbus::Variant::from("Example Buds")).unwrap(),
         );
         let mut dev_ifaces = HashMap::new();
         dev_ifaces.insert("org.bluez.Device1".to_string(), dev_props);
@@ -548,7 +567,7 @@ mod tests {
             state,
             BluetoothState::Connected {
                 count: 1,
-                device_name: Some("AirPods Pro".to_string()),
+                device_name: Some("Example Buds".to_string()),
             }
         );
     }
@@ -655,6 +674,24 @@ mod tests {
         assert_eq!(
             BluetoothModule::parse_managed_objects(&loading_objs),
             Some(BluetoothState::Loading)
+        );
+    }
+
+    #[test]
+    fn test_handle_click_while_absent_does_not_get_stuck_in_loading() {
+        let core = ModuleCore::new();
+        core.shutdown();
+        let m = BluetoothModule {
+            config: BluetoothConfig::default(),
+            last: Arc::new(Mutex::new(BluetoothState::Absent)),
+            fast_poll: Arc::new(AtomicBool::new(false)),
+            core,
+        };
+        m.handle_click(MouseButton::Left);
+        assert_eq!(
+            *crate::util::lock(&m.last),
+            BluetoothState::Absent,
+            "Clicking absent bluetooth module must not enter stuck Loading state"
         );
     }
 }

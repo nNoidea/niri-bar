@@ -7,26 +7,31 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::config::TaskbarConfig;
-use crate::niri::drag::*;
+use crate::niri::drag::{
+    apply_drag_cursor_globally, decide_hover_target, handle_source_gesture_end, logical_bar_origin, map_root_to_niri,
+    reorder_target, spawn_monitor_overlays, ChildBounds, DragController, GlobalDragState,
+};
 use crate::niri::ipc;
 use crate::niri::model::WindowInfo;
+use crate::niri::viewport::{filter_windows_for_output, TaskbarViewport};
 use crate::niri::{AppState, NiriService};
 
-pub struct WindowWidget {
-    pub button: Button,
-    pub icon_key: Rc<RefCell<String>>,
-    pub icon_scale: i32,
-    pub is_focused: bool,
-    pub tooltip: String,
+struct WindowWidget {
+    button: Button,
+    icon_key: Rc<RefCell<String>>,
+    icon_scale: i32,
+    is_focused: bool,
+    tooltip: String,
 }
 
 pub struct TaskbarWidget {
     pub container: GtkBox,
-    pub active_widgets: Rc<RefCell<HashMap<u64, WindowWidget>>>,
-    pub orientation: Orientation,
-    pub bar_position: crate::config::BarPosition,
-    pub bar_size: i32,
-    pub viewport: Rc<RefCell<TaskbarViewport>>,
+    active_widgets: Rc<RefCell<HashMap<u64, WindowWidget>>>,
+    orientation: Orientation,
+    bar_position: crate::config::BarPosition,
+    bar_size: i32,
+    viewport: Rc<RefCell<TaskbarViewport>>,
+    current_output: Rc<RefCell<Option<String>>>,
     effective_scale: Rc<Cell<i32>>,
     #[cfg(test)]
     update_tx: async_channel::Sender<()>,
@@ -39,219 +44,16 @@ fn apply_effective_scale(effective_scale: &Cell<i32>, update_tx: &async_channel:
     }
 }
 
-/// Active workspace per output: focused > active > any. Pure for testing.
-pub fn active_workspace_per_output(workspaces: &[crate::niri::model::WorkspaceInfo]) -> HashMap<String, u64> {
-    let mut map: HashMap<String, u64> = HashMap::new();
-    for ws in workspaces {
-        if ws.is_focused {
-            if let Some(ref out) = ws.output {
-                map.insert(out.clone(), ws.id);
-            }
-        }
-    }
-    for ws in workspaces {
-        if ws.is_active {
-            if let Some(ref out) = ws.output {
-                map.entry(out.clone()).or_insert(ws.id);
-            }
-        }
-    }
-    for ws in workspaces {
-        if let Some(ref out) = ws.output {
-            map.entry(out.clone()).or_insert(ws.id);
-        }
-    }
-    map
-}
-
-/// Sort spatially by workspace order, then column index, then tile index. Windows without layout go last.
-pub fn sort_windows_spatially(windows: &mut [WindowInfo], workspaces: &[crate::niri::model::WorkspaceInfo]) {
-    let ws_order: HashMap<u64, usize> = workspaces
-        .iter()
-        .enumerate()
-        .map(|(i, ws)| {
-            let order = if ws.idx > 0 { ws.idx as usize } else { i + 1 };
-            (ws.id, order)
-        })
-        .collect();
-
-    windows.sort_by_key(|w| {
-        let ws_idx = w
-            .workspace_id
-            .and_then(|id| ws_order.get(&id).copied())
-            .unwrap_or(usize::MAX);
-        let (col, tile) = w
-            .layout
-            .as_ref()
-            .and_then(|l| l.pos_in_scrolling_layout)
-            .unwrap_or((usize::MAX, usize::MAX));
-        (ws_idx, col, tile, w.id)
-    });
-}
-
-/// Filter to windows visible on `current_output`. `None` output shows
-/// nothing (never leak other monitors' windows). Pure for testing.
-pub fn filter_windows_for_output(
-    windows: &[WindowInfo],
-    workspaces: &[crate::niri::model::WorkspaceInfo],
-    current_output: &Option<String>,
-    only_current_workspace: bool,
-) -> Vec<WindowInfo> {
-    let Some(bar_out) = current_output.as_ref() else {
-        // Do not leak or mirror other monitors' windows if output is unresolved
-        return Vec::new();
-    };
-    let active_ws_for_bar = if only_current_workspace {
-        active_workspace_per_output(workspaces).get(bar_out).copied()
-    } else {
-        None
-    };
-
-    let mut filtered: Vec<WindowInfo> = windows
-        .iter()
-        .filter(|w| {
-            let Some(ws_id) = w.workspace_id else {
-                return false;
-            };
-            let Some(ws) = workspaces.iter().find(|ws| ws.id == ws_id) else {
-                return false;
-            };
-            if ws.output.as_deref() != Some(bar_out.as_str()) {
-                return false;
-            }
-            if let Some(active_ws_id) = active_ws_for_bar {
-                if ws.id != active_ws_id {
-                    return false;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect();
-    sort_windows_spatially(&mut filtered, workspaces);
-    filtered
-}
-
-/// Single Source of Truth (SSOT) for the taskbar's visible scrolling viewport.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TaskbarViewport {
-    pub start: usize,
-    pub last_focused_id: Option<u64>,
-    pub total_count: usize,
-    pub capacity: usize,
-}
-
-impl TaskbarViewport {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// User-initiated scroll: moves `start` by `delta` (+1 or -1), strictly clamped to [0, max_start].
-    /// Preserves manual scroll position without resetting `last_focused_id`.
-    pub fn scroll_by(&mut self, delta: i32) {
-        if self.total_count <= self.capacity || self.capacity == 0 {
-            self.start = 0;
-            return;
-        }
-        let max_start = self.total_count.saturating_sub(self.capacity);
-        if delta > 0 {
-            self.start = (self.start + delta as usize).min(max_start);
-        } else if delta < 0 {
-            self.start = self.start.saturating_sub((-delta) as usize);
-        }
-    }
-
-    /// Update viewport during reconcile.
-    /// - Clamps `start` if window count or capacity shrank.
-    /// - Only shifts `start` based on `focused_idx` if `focused_id` changed (user selected another window).
-    pub fn update(
-        &mut self,
-        focused_id: Option<u64>,
-        focused_idx: Option<usize>,
-        total_count: usize,
-        capacity: usize,
-        safety_margin: usize,
-    ) {
-        self.total_count = total_count;
-        self.capacity = capacity;
-
-        if total_count <= capacity || capacity == 0 {
-            self.start = 0;
-            self.last_focused_id = focused_id;
-            return;
-        }
-
-        let max_start = total_count.saturating_sub(capacity);
-        self.start = self.start.min(max_start);
-
-        let focus_changed = focused_id != self.last_focused_id;
-        self.last_focused_id = focused_id;
-
-        if focus_changed {
-            if let Some(f_idx) = focused_idx {
-                if f_idx < total_count {
-                    let safe_margin = safety_margin.min((capacity.saturating_sub(1)) / 2);
-                    let upper_threshold = self.start + capacity - 1 - safe_margin;
-                    let lower_threshold = self.start + safe_margin;
-
-                    if f_idx > upper_threshold {
-                        let shift = f_idx - upper_threshold;
-                        self.start = (self.start + shift).min(max_start);
-                    } else if f_idx < lower_threshold {
-                        let shift = lower_threshold - f_idx;
-                        self.start = self.start.saturating_sub(shift);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Calculate visible window slice `[start, end)`.
-    /// When `total_count > capacity`, renders `capacity + 1` icons so the cut-off
-    /// half icon is visible peeking into the modules area, preserving CSS padding.
-    pub fn visible_range(&self) -> (usize, usize) {
-        if self.total_count == 0 || self.capacity == 0 {
-            return (0, 0);
-        }
-        if self.total_count <= self.capacity {
-            return (0, self.total_count);
-        }
-        let end = (self.start + self.capacity + 1).min(self.total_count);
-        (self.start, end)
-    }
-}
-
-/// Calculate the visible window slice `[start, end)` for taskbar icons.
-///
-/// Ensures the taskbar never renders more than `capacity` items, staying within
-/// the available bar space without overlapping or pushing modules.
-/// Tracks `focused_idx` and shifts `start` with hysteresis and an optional `safety_margin`.
-#[cfg(test)]
-pub fn calculate_sliding_window(
-    current_start: usize,
-    total_count: usize,
-    capacity: usize,
-    safety_margin: usize,
-    focused_idx: Option<usize>,
-) -> (usize, usize) {
-    let mut vp = TaskbarViewport {
-        start: current_start,
-        last_focused_id: None,
-        total_count,
-        capacity,
-    };
-    vp.update(Some(1), focused_idx, total_count, capacity, safety_margin);
-    vp.visible_range()
-}
-
 fn relative_drag_coords(
     global_x: f64,
     global_y: f64,
     logical: Option<&crate::niri::model::LogicalOutput>,
+    bar_position: crate::config::BarPosition,
+    bar_size: i32,
     container_off: (f64, f64),
 ) -> (f64, f64) {
-    let (mon_x, mon_y) = logical.map_or((0.0, 0.0), |l| (f64::from(l.x), f64::from(l.y)));
-    (global_x - mon_x - container_off.0, global_y - mon_y - container_off.1)
+    let (bar_x, bar_y) = logical.map_or((0.0, 0.0), |l| logical_bar_origin(l, bar_position, bar_size));
+    (global_x - bar_x - container_off.0, global_y - bar_y - container_off.1)
 }
 
 fn container_root_offset(container: &GtkBox) -> (f64, f64) {
@@ -273,7 +75,7 @@ struct DragButtonCtx<'a> {
     state: &'a Arc<std::sync::Mutex<AppState>>,
     drag: &'a Arc<DragController>,
     niri_tx: &'a async_channel::Sender<()>,
-    current_output: &'a Option<String>,
+    current_output: &'a Rc<RefCell<Option<String>>>,
     viewport: &'a Rc<RefCell<TaskbarViewport>>,
     bar_position: crate::config::BarPosition,
     bar_size: i32,
@@ -332,15 +134,34 @@ fn apply_existing_widget_state(
         }
     }
 
-    if config.show_tooltips && widget.tooltip != view.title {
-        widget.button.set_tooltip_text(Some(view.title));
-        widget.tooltip = view.title.to_string();
+    if config.show_tooltips {
+        if widget.tooltip != view.title {
+            widget.button.set_tooltip_text(Some(view.title));
+            widget.tooltip = view.title.to_string();
+        }
+    } else if !widget.tooltip.is_empty() {
+        widget.button.set_tooltip_text(None);
+        widget.tooltip.clear();
     }
 
     if *widget.icon_key.borrow() != view.icon_key || widget.icon_scale != view.scale_factor {
-        let img =
-            crate::icon::create_app_image_with_pid(view.icon_key, view.window.pid, config.icon_size, view.scale_factor);
-        widget.button.set_child(Some(&img));
+        if let Some(img) = widget.button.child().and_then(|c| c.downcast::<gtk::Image>().ok()) {
+            crate::icon::update_app_image_with_pid(
+                &img,
+                view.icon_key,
+                view.window.pid,
+                config.icon_size,
+                view.scale_factor,
+            );
+        } else {
+            let img = crate::icon::create_app_image_with_pid(
+                view.icon_key,
+                view.window.pid,
+                config.icon_size,
+                view.scale_factor,
+            );
+            widget.button.set_child(Some(&img));
+        }
         *widget.icon_key.borrow_mut() = view.icon_key.to_string();
         widget.icon_scale = view.scale_factor;
     }
@@ -372,7 +193,7 @@ fn attach_drag_and_click_gesture(
 ) {
     // Capture-phase GestureDrag grabs the pointer sequence in `connect_drag_begin`
     // so `connect_drag_update` keeps receiving motion after leaving the button.
-    let current_output_clone = ctx.current_output.clone();
+    let current_output_ref = Rc::clone(ctx.current_output);
     let drag_begin_ctrl = Arc::clone(ctx.drag);
     let drag_update_ctrl = Arc::clone(ctx.drag);
     let drag_end_ctrl = Arc::clone(ctx.drag);
@@ -412,7 +233,7 @@ fn attach_drag_and_click_gesture(
             .unwrap_or(idx);
 
         let global_idx = vp_press.borrow().start + current_idx;
-        let out_name = current_output_clone.clone();
+        let out_name = current_output_ref.borrow().clone();
         let (start_global_x, start_global_y) = {
             let st = crate::util::lock(&state_press);
             let (pt, _) = map_root_to_niri(root_x, root_y, &out_name, &st.outputs, bar_pos, bar_sz);
@@ -487,7 +308,8 @@ fn attach_drag_and_click_gesture(
     let btn_end_weak = button.downgrade();
     drag_gesture.connect_drag_end(move |_, _, _| {
         let b_release = btn_end_weak.upgrade();
-        drag_end_ctrl.handle_source_gesture_end(
+        handle_source_gesture_end(
+            &drag_end_ctrl,
             window_id,
             seq_cancelled_end.get(),
             b_release.as_ref(),
@@ -524,8 +346,10 @@ fn create_window_button(view: &WindowRenderView<'_>, ctx: DragButtonCtx<'_>) -> 
         button.set_tooltip_text(Some(view.title));
     }
 
-    attach_middle_click_close(&button, window_id);
-    attach_drag_and_click_gesture(&button, window_id, &shared_icon_key, ctx);
+    if !view.is_ghost_preview {
+        attach_middle_click_close(&button, window_id);
+        attach_drag_and_click_gesture(&button, window_id, &shared_icon_key, ctx);
+    }
 
     (button, shared_icon_key)
 }
@@ -555,7 +379,6 @@ fn snapshot_windows_for_reconcile(
 
 struct ReconcileCtx<'a> {
     current_output: &'a Option<String>,
-    state: &'a Arc<std::sync::Mutex<AppState>>,
     config: &'a TaskbarConfig,
     niri_service: &'a Arc<NiriService>,
     drag_snapshot: Option<&'a GlobalDragState>,
@@ -575,6 +398,7 @@ impl TaskbarWidget {
         container.add_css_class("taskbar");
         let active_widgets = Rc::new(RefCell::new(HashMap::new()));
         let viewport = Rc::new(RefCell::new(TaskbarViewport::new()));
+        let current_output = Rc::new(RefCell::new(None));
 
         let vp_scroll = Rc::clone(&viewport);
         let tx_clone = update_tx.clone();
@@ -626,6 +450,7 @@ impl TaskbarWidget {
             bar_position,
             bar_size,
             viewport,
+            current_output,
             effective_scale,
             #[cfg(test)]
             update_tx,
@@ -641,11 +466,13 @@ impl TaskbarWidget {
     pub fn reconcile(
         &self,
         current_output: &Option<String>,
-        state: &Arc<std::sync::Mutex<AppState>>,
         config: &TaskbarConfig,
         niri_service: &Arc<NiriService>,
         capacity: usize,
     ) {
+        if *self.current_output.borrow() != *current_output {
+            (*self.current_output.borrow_mut()).clone_from(current_output);
+        }
         if !config.enabled {
             self.container.set_visible(false);
             return;
@@ -664,8 +491,12 @@ impl TaskbarWidget {
                 .then_some(d.window_id)
         });
 
-        let (mut filtered_windows, total_sys_windows, curr_logical, preview_drag_win) =
-            snapshot_windows_for_reconcile(state, current_output, config.only_current_workspace, drag_want_id);
+        let (mut filtered_windows, total_sys_windows, curr_logical, preview_drag_win) = snapshot_windows_for_reconcile(
+            &niri_service.state,
+            current_output,
+            config.only_current_workspace,
+            drag_want_id,
+        );
 
         log_debug!(
             "taskbar",
@@ -677,7 +508,6 @@ impl TaskbarWidget {
 
         let ctx = ReconcileCtx {
             current_output,
-            state,
             config,
             niri_service,
             drag_snapshot: drag_snapshot.as_ref(),
@@ -719,6 +549,8 @@ impl TaskbarWidget {
             drag.current_global_x,
             drag.current_global_y,
             ctx.curr_logical,
+            self.bar_position,
+            self.bar_size,
             container_root_offset(&self.container),
         );
         let mut slot = None;
@@ -764,14 +596,22 @@ impl TaskbarWidget {
         preview_window_id: Option<u64>,
         start_idx: usize,
     ) {
-        let mut widgets_map = self.active_widgets.borrow_mut();
-        widgets_map.retain(|id, w| {
-            let keep = visible_windows.iter().any(|vw| vw.id == *id);
-            if !keep {
-                self.container.remove(&w.button);
-            }
-            keep
-        });
+        // Release `active_widgets` borrow before mutating GTK container children.
+        let removed_buttons: Vec<Button> = {
+            let mut widgets_map = self.active_widgets.borrow_mut();
+            let mut removed = Vec::new();
+            widgets_map.retain(|id, w| {
+                let keep = visible_windows.iter().any(|vw| vw.id == *id);
+                if !keep {
+                    removed.push(w.button.clone());
+                }
+                keep
+            });
+            removed
+        };
+        for btn in removed_buttons {
+            self.container.remove(&btn);
+        }
 
         let is_vertical = self.orientation == Orientation::Vertical;
         let any_locally_dragging = ctx
@@ -791,19 +631,21 @@ impl TaskbarWidget {
                 scale_factor,
             };
 
-            if let Some(widget) = widgets_map.get_mut(&win_id) {
-                apply_existing_widget_state(widget, &view, ctx.drag_snapshot, ctx.current_output, ctx.config);
+            let existing = self.active_widgets.borrow_mut().remove(&win_id);
+            if let Some(mut widget) = existing {
+                apply_existing_widget_state(&mut widget, &view, ctx.drag_snapshot, ctx.current_output, ctx.config);
                 if !any_locally_dragging {
                     crate::util::reorder_box_child(&self.container, &widget.button, idx);
                 }
+                self.active_widgets.borrow_mut().insert(win_id, widget);
             } else {
                 let (button, shared_icon_key) = create_window_button(
                     &view,
                     DragButtonCtx {
-                        state: ctx.state,
+                        state: &ctx.niri_service.state,
                         drag: &ctx.niri_service.drag,
                         niri_tx: &ctx.niri_service.update_tx,
-                        current_output: ctx.current_output,
+                        current_output: &self.current_output,
                         viewport: &self.viewport,
                         bar_position: self.bar_position,
                         bar_size: self.bar_size,
@@ -814,14 +656,18 @@ impl TaskbarWidget {
                 );
                 self.container.append(&button);
                 crate::util::reorder_box_child(&self.container, &button, idx);
-                widgets_map.insert(
+                self.active_widgets.borrow_mut().insert(
                     win_id,
                     WindowWidget {
                         button,
                         icon_key: shared_icon_key,
                         icon_scale: scale_factor,
                         is_focused: window.is_focused,
-                        tooltip: title.to_string(),
+                        tooltip: if ctx.config.show_tooltips {
+                            title.to_string()
+                        } else {
+                            String::new()
+                        },
                     },
                 );
             }
@@ -829,16 +675,23 @@ impl TaskbarWidget {
 
         if any_locally_dragging {
             if let Some(drag) = ctx.drag_snapshot {
-                if let Some(drag_widget) = widgets_map.get(&drag.window_id) {
+                let drag_btn = self
+                    .active_widgets
+                    .borrow()
+                    .get(&drag.window_id)
+                    .map(|w| w.button.clone());
+                if let Some(btn) = drag_btn {
                     let rel_coords = relative_drag_coords(
                         drag.current_global_x,
                         drag.current_global_y,
                         ctx.curr_logical,
+                        self.bar_position,
+                        self.bar_size,
                         container_root_offset(&self.container),
                     );
                     update_local_drag_reorder(
                         &self.container,
-                        &drag_widget.button,
+                        &btn,
                         rel_coords,
                         is_vertical,
                         start_idx,
@@ -897,400 +750,11 @@ fn update_local_drag_reorder(
 
 #[cfg(test)]
 mod tests {
-    use super::{calculate_sliding_window, filter_windows_for_output, sort_windows_spatially};
-    use crate::niri::model::{WindowInfo, WindowLayout, WorkspaceInfo};
-
-    #[test]
-    fn test_taskbar_spatial_sorting() {
-        let mut windows = [
-            WindowInfo {
-                id: 1,
-                title: Some("Col 2 Tile 0".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(1),
-                is_focused: false,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((2, 0)),
-                }),
-            },
-            WindowInfo {
-                id: 2,
-                title: Some("Col 0 Tile 1".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(1),
-                is_focused: false,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((0, 1)),
-                }),
-            },
-            WindowInfo {
-                id: 3,
-                title: Some("Col 0 Tile 0".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(1),
-                is_focused: false,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((0, 0)),
-                }),
-            },
-            WindowInfo {
-                id: 4,
-                title: Some("Col 1 Tile 0".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(1),
-                is_focused: false,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((1, 0)),
-                }),
-            },
-        ];
-
-        sort_windows_spatially(&mut windows, &[]);
-
-        assert_eq!(windows[0].id, 3); // (0, 0)
-        assert_eq!(windows[1].id, 2); // (0, 1)
-        assert_eq!(windows[2].id, 4); // (1, 0)
-        assert_eq!(windows[3].id, 1); // (2, 0)
-    }
-
-    #[test]
-    fn test_taskbar_workspace_filtering() {
-        let workspaces = [
-            WorkspaceInfo {
-                id: 1,
-                idx: 1,
-                output: Some("eDP-1".to_string()),
-                is_active: true,
-                is_focused: true,
-            },
-            WorkspaceInfo {
-                id: 2,
-                idx: 2,
-                output: Some("eDP-1".to_string()),
-                is_active: false,
-                is_focused: false,
-            },
-            WorkspaceInfo {
-                id: 3,
-                idx: 1,
-                output: Some("DP-1".to_string()),
-                is_active: true,
-                is_focused: false,
-            },
-        ];
-
-        let windows = [
-            WindowInfo {
-                id: 10,
-                title: Some("eDP-1 active ws".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(1),
-                is_focused: true,
-                layout: None,
-            },
-            WindowInfo {
-                id: 20,
-                title: Some("eDP-1 inactive ws".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(2),
-                is_focused: false,
-                layout: None,
-            },
-            WindowInfo {
-                id: 30,
-                title: Some("DP-1 active ws".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(3),
-                is_focused: false,
-                layout: None,
-            },
-        ];
-
-        let current_output = Some("eDP-1".to_string());
-
-        // Test with only_current_workspace = true (exercises production code)
-        let only_current = filter_windows_for_output(&windows, &workspaces, &current_output, true);
-
-        assert_eq!(only_current.len(), 1);
-        assert_eq!(only_current[0].id, 10);
-
-        // Test with only_current_workspace = false
-        let all_on_output = filter_windows_for_output(&windows, &workspaces, &current_output, false);
-
-        assert_eq!(all_on_output.len(), 2);
-        assert_eq!(all_on_output[0].id, 10);
-        assert_eq!(all_on_output[1].id, 20);
-    }
-
-    #[test]
-    fn test_taskbar_groups_by_workspace_then_spatial_order() {
-        let workspaces = [
-            WorkspaceInfo {
-                id: 1,
-                idx: 1,
-                output: Some("eDP-1".to_string()),
-                is_active: true,
-                is_focused: true,
-            },
-            WorkspaceInfo {
-                id: 2,
-                idx: 2,
-                output: Some("eDP-1".to_string()),
-                is_active: false,
-                is_focused: false,
-            },
-        ];
-
-        let windows = [
-            // App on WS 2, col 0
-            WindowInfo {
-                id: 10,
-                title: Some("WS 2 Col 0".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(2),
-                is_focused: false,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((0, 0)),
-                }),
-            },
-            // App on WS 1, col 1
-            WindowInfo {
-                id: 20,
-                title: Some("WS 1 Col 1".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(1),
-                is_focused: false,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((1, 0)),
-                }),
-            },
-            // App on WS 1, col 0
-            WindowInfo {
-                id: 30,
-                title: Some("WS 1 Col 0".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(1),
-                is_focused: true,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((0, 0)),
-                }),
-            },
-            // App on WS 2, col 1
-            WindowInfo {
-                id: 40,
-                title: Some("WS 2 Col 1".to_string()),
-                app_id: None,
-                pid: None,
-                workspace_id: Some(2),
-                is_focused: false,
-                layout: Some(WindowLayout {
-                    pos_in_scrolling_layout: Some((1, 0)),
-                }),
-            },
-        ];
-
-        let current_output = Some("eDP-1".to_string());
-        let result = filter_windows_for_output(&windows, &workspaces, &current_output, false);
-
-        let ids: Vec<u64> = result.iter().map(|w| w.id).collect();
-        // Must group all WS 1 windows first (ordered col 0 then col 1),
-        // followed by all WS 2 windows (ordered col 0 then col 1).
-        assert_eq!(ids, vec![30, 20, 10, 40]);
-    }
-
-    #[test]
-    fn test_taskbar_unresolved_output_shows_nothing() {
-        let workspaces = [WorkspaceInfo {
-            id: 1,
-            idx: 1,
-            output: Some("eDP-1".to_string()),
-            is_active: true,
-            is_focused: true,
-        }];
-        let windows = [WindowInfo {
-            id: 10,
-            title: Some("win".to_string()),
-            app_id: None,
-            pid: None,
-            workspace_id: Some(1),
-            is_focused: true,
-            layout: None,
-        }];
-        // Never leak other monitors' windows when output is unresolved.
-        let filtered = filter_windows_for_output(&windows, &workspaces, &None, false);
-        assert!(filtered.is_empty());
-    }
-
-    #[test]
-    fn test_sliding_window_empty_or_zero_capacity() {
-        assert_eq!(calculate_sliding_window(0, 0, 5, 1, None), (0, 0));
-        assert_eq!(calculate_sliding_window(0, 10, 0, 1, None), (0, 0));
-    }
-
-    #[test]
-    fn test_sliding_window_fits_within_capacity() {
-        // 4 windows with capacity 5 -> all visible, start is 0
-        assert_eq!(calculate_sliding_window(0, 4, 5, 1, Some(2)), (0, 4));
-        assert_eq!(calculate_sliding_window(0, 5, 5, 1, Some(4)), (0, 5));
-    }
-
-    #[test]
-    fn test_sliding_window_forward_navigation_without_safety() {
-        // Capacity 5 full icons, Total 10, Safety 0
-        // Window 1 to 5 (indices 0..4) -> no shift, renders 6 items (0..6) with 6th as cut-off icon
-        assert_eq!(calculate_sliding_window(0, 10, 5, 0, Some(0)), (0, 6));
-        assert_eq!(calculate_sliding_window(0, 10, 5, 0, Some(4)), (0, 6));
-
-        // Window 6 (index 5) is the cut-off icon -> shifts by 1 app (start becomes 1, renders 1..7)
-        assert_eq!(calculate_sliding_window(0, 10, 5, 0, Some(5)), (1, 7));
-
-        // Window 7 (index 6) from start 1 -> shifts to start 2 (renders 2..8)
-        assert_eq!(calculate_sliding_window(1, 10, 5, 0, Some(6)), (2, 8));
-    }
-
-    #[test]
-    fn test_sliding_window_forward_navigation_with_safety() {
-        // Capacity 5 full icons, Total 10, Safety 1
-        // Threshold: start + 5 - 1 - 1 = 3 (4th window, index 3).
-        // 5th window (index 4) exceeds threshold 3 -> shifts start to 1! (renders 1..7)
-        assert_eq!(calculate_sliding_window(0, 10, 5, 1, Some(3)), (0, 6));
-        assert_eq!(calculate_sliding_window(0, 10, 5, 1, Some(4)), (1, 7));
-        assert_eq!(calculate_sliding_window(1, 10, 5, 1, Some(5)), (2, 8));
-    }
-
-    #[test]
-    fn test_sliding_window_backward_hysteresis_and_threshold() {
-        // Currently at start 4 (showing indices 4..10)
-        // Upper threshold = 4 + 5 - 1 - 1 = 7. Lower threshold = 4 + 1 = 5.
-        // Navigating back: index 7, 6, 5 remain in view without shift (hysteresis)
-        assert_eq!(calculate_sliding_window(4, 10, 5, 1, Some(7)), (4, 10));
-        assert_eq!(calculate_sliding_window(4, 10, 5, 1, Some(6)), (4, 10));
-        assert_eq!(calculate_sliding_window(4, 10, 5, 1, Some(5)), (4, 10));
-
-        // When navigating to index 4 (< lower threshold 5) -> shifts back to start 3 (renders 3..9)
-        assert_eq!(calculate_sliding_window(4, 10, 5, 1, Some(4)), (3, 9));
-
-        // Moving back to index 0 -> clamped at start 0 (renders 0..6)
-        assert_eq!(calculate_sliding_window(3, 10, 5, 1, Some(0)), (0, 6));
-    }
-
-    #[test]
-    fn test_sliding_window_large_jump() {
-        // 100 windows, capacity 10, safety 1. Jump directly from 0 to window 90 (index 89)
-        // Upper threshold for start S: S + 10 - 1 - 1 = S + 8.
-        // For index 89, S = 89 - 8 = 81.
-        // End is (81 + 10 + 1) = 92 (10 full + 1 half icon)
-        let (start, end) = calculate_sliding_window(0, 100, 10, 1, Some(89));
-        assert_eq!((start, end), (81, 92));
-        assert!(89 >= start && 89 < end);
-
-        // Jump to last window 100 (index 99) -> clamped to max_start 90 (renders 90..100)
-        let (start, end) = calculate_sliding_window(0, 100, 10, 1, Some(99));
-        assert_eq!((start, end), (90, 100));
-    }
-
-    #[test]
-    fn test_sliding_window_no_focus_keeps_valid_range() {
-        // No focused window keeps current start clamped, renders capacity + 1
-        assert_eq!(calculate_sliding_window(2, 10, 5, 1, None), (2, 8));
-        assert_eq!(calculate_sliding_window(8, 10, 5, 1, None), (5, 10));
-    }
-
-    #[test]
-    fn test_taskbar_viewport_manual_scroll_retention() {
-        use super::TaskbarViewport;
-        let mut vp = TaskbarViewport::new();
-        // Focus window 1 (id: 101, idx: 0), total 10, capacity 5, safety 1
-        vp.update(Some(101), Some(0), 10, 5, 1);
-        assert_eq!(vp.start, 0);
-
-        // User manually scrolls down by 2 (towards later windows)
-        vp.scroll_by(2);
-        assert_eq!(vp.start, 2);
-
-        // Subsequent reconcile with the SAME focused window (id: 101) must NOT snap back!
-        vp.update(Some(101), Some(0), 10, 5, 1);
-        assert_eq!(
-            vp.start, 2,
-            "Manual scroll must not snap back when focus has not changed"
-        );
-
-        // User scrolls down past max_start (10 - 5 = 5)
-        vp.scroll_by(10);
-        assert_eq!(vp.start, 5);
-
-        // User scrolls up
-        vp.scroll_by(-2);
-        assert_eq!(vp.start, 3);
-    }
-
-    #[test]
-    fn test_taskbar_viewport_focus_change_triggers_auto_scroll() {
-        use super::TaskbarViewport;
-        let mut vp = TaskbarViewport::new();
-        // Initially window 101 at index 0
-        vp.update(Some(101), Some(0), 10, 5, 1);
-        assert_eq!(vp.start, 0);
-
-        // Focus changes to window 105 (at index 4). Threshold with safety 1 is 0 + 5 - 1 - 1 = 3.
-        // Index 4 > 3 -> shifts start to 1.
-        vp.update(Some(105), Some(4), 10, 5, 1);
-        assert_eq!(vp.start, 1);
-
-        // Focus changes to window 109 (at index 8).
-        // Upper threshold for start S: S + 3. Index 8 -> start becomes 8 - 3 = 5.
-        vp.update(Some(109), Some(8), 10, 5, 1);
-        assert_eq!(vp.start, 5);
-    }
-
-    #[test]
-    fn test_taskbar_viewport_clamping_on_window_shrink() {
-        use super::TaskbarViewport;
-        let mut vp = TaskbarViewport::new();
-        vp.start = 5;
-        // Total shrinks from 10 to 4 windows, capacity 5 -> max_start is 0
-        vp.update(Some(101), Some(0), 4, 5, 1);
-        assert_eq!(vp.start, 0);
-    }
-
-    #[test]
-    fn test_taskbar_viewport_visible_range() {
-        use super::TaskbarViewport;
-        let mut vp = TaskbarViewport::new();
-        vp.update(None, None, 0, 5, 1);
-        assert_eq!(vp.visible_range(), (0, 0));
-
-        vp.update(None, None, 4, 5, 1);
-        assert_eq!(vp.visible_range(), (0, 4));
-
-        vp.update(None, None, 5, 5, 1);
-        assert_eq!(vp.visible_range(), (0, 5));
-
-        // 10 windows, capacity 5: renders start..start+capacity+1 (peeking icon)
-        vp.update(None, None, 10, 5, 1);
-        vp.start = 2;
-        assert_eq!(vp.visible_range(), (2, 8));
-
-        // At end: 10 windows, start = 5
-        vp.start = 5;
-        assert_eq!(vp.visible_range(), (5, 10));
-    }
-
     #[test]
     fn test_taskbar_button_click_gestures_use_capture_phase() {
         crate::util::run_gtk_test(|| {
             use crate::config::TaskbarConfig;
-            use crate::niri::{AppState, NiriService, WindowInfo, WorkspaceInfo};
+            use crate::niri::{AppState, NiriService};
             use gtk::prelude::*;
 
             let niri = std::sync::Arc::new(NiriService::new_mock());
@@ -1304,25 +768,12 @@ mod tests {
             );
             {
                 let mut st = AppState::default();
-                st.workspaces.push(WorkspaceInfo {
-                    id: 1,
-                    idx: 1,
-                    output: Some("eDP-1".into()),
-                    is_active: true,
-                    is_focused: true,
-                });
-                st.windows.push(WindowInfo {
-                    id: 99,
-                    title: Some("Firefox".into()),
-                    app_id: Some("firefox".into()),
-                    workspace_id: Some(1),
-                    is_focused: true,
-                    layout: Default::default(),
-                    pid: None,
-                });
+                st.workspaces.push(test_ws(1, 1, "eDP-1", true));
+                st.windows
+                    .push(test_win(99, "Example Browser", "org.example.Browser", 1, true, None));
                 *crate::util::lock(&niri.state) = st;
             }
-            tb.reconcile(&Some("eDP-1".into()), &niri.state, &TaskbarConfig::default(), &niri, 10);
+            tb.reconcile(&Some("eDP-1".into()), &TaskbarConfig::default(), &niri, 10);
 
             let children = crate::util::widget_children(&tb.container);
             assert_eq!(children.len(), 1);
@@ -1372,12 +823,58 @@ mod tests {
         });
     }
 
+    fn test_ws(id: u64, idx: u8, output: &str, focused: bool) -> crate::niri::model::WorkspaceInfo {
+        crate::niri::model::WorkspaceInfo {
+            id,
+            idx,
+            output: Some(output.into()),
+            is_active: true,
+            is_focused: focused,
+        }
+    }
+
+    fn test_win(
+        id: u64,
+        title: &str,
+        app_id: &str,
+        ws_id: u64,
+        focused: bool,
+        col: Option<usize>,
+    ) -> crate::niri::model::WindowInfo {
+        crate::niri::model::WindowInfo {
+            id,
+            title: Some(title.into()),
+            app_id: Some(app_id.into()),
+            workspace_id: Some(ws_id),
+            is_focused: focused,
+            layout: col.map(|c| crate::niri::model::WindowLayout {
+                pos_in_scrolling_layout: Some((c, 1)),
+            }),
+            pid: None,
+        }
+    }
+
+    fn test_out(x: i32, w: u32, h: u32) -> crate::niri::model::OutputInfo {
+        crate::niri::model::OutputInfo {
+            make: None,
+            model: None,
+            physical_size: None,
+            logical: Some(crate::niri::model::LogicalOutput {
+                x,
+                y: 0,
+                width: w,
+                height: h,
+                scale: Some(1.0),
+            }),
+        }
+    }
+
     #[test]
     fn test_reconcile_during_local_drag_preserves_reordered_box_position() {
         crate::util::run_gtk_test(|| {
             use crate::config::TaskbarConfig;
             use crate::niri::drag::GlobalDragState;
-            use crate::niri::{AppState, NiriService, WindowInfo, WorkspaceInfo};
+            use crate::niri::{AppState, NiriService};
             use gtk::prelude::*;
 
             let niri = std::sync::Arc::new(NiriService::new_mock());
@@ -1391,29 +888,20 @@ mod tests {
             );
             {
                 let mut st = AppState::default();
-                st.workspaces.push(WorkspaceInfo {
-                    id: 1,
-                    idx: 1,
-                    output: Some("eDP-1".into()),
-                    is_active: true,
-                    is_focused: true,
-                });
+                st.workspaces.push(test_ws(1, 1, "eDP-1", true));
                 for (id, col) in [(10u64, 1usize), (20u64, 2usize), (30u64, 3usize)] {
-                    st.windows.push(WindowInfo {
+                    st.windows.push(test_win(
                         id,
-                        title: Some(format!("Win {id}")),
-                        app_id: Some("firefox".into()),
-                        workspace_id: Some(1),
-                        is_focused: id == 10,
-                        layout: Some(crate::niri::model::WindowLayout {
-                            pos_in_scrolling_layout: Some((col, 1)),
-                        }),
-                        pid: None,
-                    });
+                        &format!("Win {id}"),
+                        "org.example.Browser",
+                        1,
+                        id == 10,
+                        Some(col),
+                    ));
                 }
                 *crate::util::lock(&niri.state) = st;
             }
-            tb.reconcile(&Some("eDP-1".into()), &niri.state, &TaskbarConfig::default(), &niri, 10);
+            tb.reconcile(&Some("eDP-1".into()), &TaskbarConfig::default(), &niri, 10);
 
             let initial_children = crate::util::widget_children(&tb.container);
             assert_eq!(initial_children.len(), 3);
@@ -1434,11 +922,10 @@ mod tests {
                 target_output: None,
                 target_slot: 0,
                 target_slot_valid: false,
-                generation: 1,
             }));
 
             // Reconcile while dragging locally must NOT snap btn_10 back to index 0
-            tb.reconcile(&Some("eDP-1".into()), &niri.state, &TaskbarConfig::default(), &niri, 10);
+            tb.reconcile(&Some("eDP-1".into()), &TaskbarConfig::default(), &niri, 10);
 
             let after_children = crate::util::widget_children(&tb.container);
             assert_eq!(
@@ -1456,8 +943,7 @@ mod tests {
         crate::util::run_gtk_test(|| {
             use crate::config::TaskbarConfig;
             use crate::niri::drag::GlobalDragState;
-            use crate::niri::model::{LogicalOutput, OutputInfo};
-            use crate::niri::{AppState, NiriService, WindowInfo, WorkspaceInfo};
+            use crate::niri::{AppState, NiriService};
             use gtk::prelude::*;
             use std::collections::HashMap;
 
@@ -1480,88 +966,28 @@ mod tests {
             );
 
             let mut outputs = HashMap::new();
-            outputs.insert(
-                "eDP-1".to_string(),
-                OutputInfo {
-                    name: Some("eDP-1".to_string()),
-                    make: None,
-                    model: None,
-                    physical_size: None,
-                    logical: Some(LogicalOutput {
-                        x: 0,
-                        y: 0,
-                        width: 1422,
-                        height: 800,
-                        scale: Some(1.0),
-                    }),
-                },
-            );
-            outputs.insert(
-                "DP-1".to_string(),
-                OutputInfo {
-                    name: Some("DP-1".to_string()),
-                    make: None,
-                    model: None,
-                    physical_size: None,
-                    logical: Some(LogicalOutput {
-                        x: 1423,
-                        y: 0,
-                        width: 1920,
-                        height: 1080,
-                        scale: Some(1.0),
-                    }),
-                },
-            );
+            outputs.insert("eDP-1".to_string(), test_out(0, 1422, 800));
+            outputs.insert("DP-1".to_string(), test_out(1423, 1920, 1080));
 
             {
                 let mut st = AppState {
                     outputs,
                     ..Default::default()
                 };
-                st.workspaces.push(WorkspaceInfo {
-                    id: 1,
-                    idx: 1,
-                    output: Some("eDP-1".into()),
-                    is_active: true,
-                    is_focused: true,
-                });
-                st.workspaces.push(WorkspaceInfo {
-                    id: 2,
-                    idx: 2,
-                    output: Some("DP-1".into()),
-                    is_active: true,
-                    is_focused: false,
-                });
-                st.windows.push(WindowInfo {
-                    id: 10,
-                    title: Some("Firefox".into()),
-                    app_id: Some("firefox".into()),
-                    workspace_id: Some(1),
-                    is_focused: true,
-                    layout: Some(crate::niri::model::WindowLayout {
-                        pos_in_scrolling_layout: Some((1, 1)),
-                    }),
-                    pid: None,
-                });
-                st.windows.push(WindowInfo {
-                    id: 20,
-                    title: Some("Terminal".into()),
-                    app_id: Some("firefox".into()),
-                    workspace_id: Some(2),
-                    is_focused: false,
-                    layout: Some(crate::niri::model::WindowLayout {
-                        pos_in_scrolling_layout: Some((1, 1)),
-                    }),
-                    pid: None,
-                });
+                st.workspaces.push(test_ws(1, 1, "eDP-1", true));
+                st.workspaces.push(test_ws(2, 2, "DP-1", false));
+                st.windows
+                    .push(test_win(10, "Example Browser", "org.example.Browser", 1, true, Some(1)));
+                st.windows
+                    .push(test_win(20, "Terminal", "org.example.Browser", 2, false, Some(1)));
                 *crate::util::lock(&niri.state) = st;
             }
 
             let cfg = TaskbarConfig::default();
 
             // Initial reconcile: source bar has win 10, target bar has win 20
-            tb_source.reconcile(&Some("eDP-1".into()), &niri.state, &cfg, &niri, 10);
-            tb_target.reconcile(&Some("DP-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_source.reconcile(&Some("eDP-1".into()), &cfg, &niri, 10);
+            tb_target.reconcile(&Some("DP-1".into()), &cfg, &niri, 10);
 
             assert_eq!(crate::util::widget_children(&tb_source.container).len(), 1);
             assert_eq!(crate::util::widget_children(&tb_target.container).len(), 1);
@@ -1580,11 +1006,10 @@ mod tests {
                 target_output: Some("DP-1".into()),
                 target_slot: 0,
                 target_slot_valid: false,
-                generation: 1,
             }));
 
             // Target bar reconciles: must insert ghost preview button
-            tb_target.reconcile(&Some("DP-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_target.reconcile(&Some("DP-1".into()), &cfg, &niri, 10);
             let target_children = crate::util::widget_children(&tb_target.container);
             assert_eq!(
                 target_children.len(),
@@ -1600,6 +1025,21 @@ mod tests {
                 preview_btn.has_css_class("drag-placeholder"),
                 "Ghost preview button must have .drag-placeholder class"
             );
+            let preview_controllers = preview_btn.observe_controllers();
+            let baseline_btn = gtk::Button::new();
+            let baseline_controllers = baseline_btn.observe_controllers();
+            assert_eq!(
+                preview_controllers.n_items(),
+                baseline_controllers.n_items(),
+                "Ghost preview button must not attach extra interactive drag/close controllers"
+            );
+            for i in 0..preview_controllers.n_items() {
+                let ctrl = preview_controllers.item(i).unwrap();
+                assert!(
+                    !ctrl.is::<gtk::GestureDrag>(),
+                    "Ghost preview button must not attach GestureDrag"
+                );
+            }
 
             // DragController target_slot_valid must now be true
             {
@@ -1609,7 +1049,7 @@ mod tests {
             }
 
             // Source bar reconciles: win 10 button must become drag-source-away with opacity 0.0
-            tb_source.reconcile(&Some("eDP-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_source.reconcile(&Some("eDP-1".into()), &cfg, &niri, 10);
             let source_children = crate::util::widget_children(&tb_source.container);
             assert_eq!(source_children.len(), 1);
             assert!(
@@ -1626,7 +1066,7 @@ mod tests {
             niri.drag.set_for_test(None);
 
             // Target bar reconciles again: ghost preview button must be removed
-            tb_target.reconcile(&Some("DP-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_target.reconcile(&Some("DP-1".into()), &cfg, &niri, 10);
             let target_clean_children = crate::util::widget_children(&tb_target.container);
             assert_eq!(
                 target_clean_children.len(),
@@ -1639,7 +1079,7 @@ mod tests {
             );
 
             // Source bar reconciles again: source button restores opacity and removes drag-source-away
-            tb_source.reconcile(&Some("eDP-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_source.reconcile(&Some("eDP-1".into()), &cfg, &niri, 10);
             let source_clean_children = crate::util::widget_children(&tb_source.container);
             assert_eq!(source_clean_children.len(), 1);
             assert!(
@@ -1658,7 +1098,8 @@ mod tests {
     fn test_removed_taskbar_button_destroys_without_cycle() {
         crate::util::run_gtk_test(|| {
             use crate::config::TaskbarConfig;
-            use crate::niri::{AppState, NiriService, WindowInfo, WorkspaceInfo};
+            use crate::niri::model::{WindowInfo, WorkspaceInfo};
+            use crate::niri::{AppState, NiriService};
             use gtk::prelude::*;
             use std::cell::Cell;
             use std::rc::Rc;
@@ -1696,7 +1137,7 @@ mod tests {
                 });
                 *crate::util::lock(&niri.state) = st;
             }
-            tb.reconcile(&Some("OUT-1".into()), &niri.state, &TaskbarConfig::default(), &niri, 10);
+            tb.reconcile(&Some("OUT-1".into()), &TaskbarConfig::default(), &niri, 10);
 
             let children = crate::util::widget_children(&tb.container);
             assert_eq!(children.len(), 1);
@@ -1707,7 +1148,7 @@ mod tests {
 
             // Window closes: reconcile removes the button
             crate::util::lock(&niri.state).windows.clear();
-            tb.reconcile(&Some("OUT-1".into()), &niri.state, &TaskbarConfig::default(), &niri, 10);
+            tb.reconcile(&Some("OUT-1".into()), &TaskbarConfig::default(), &niri, 10);
             assert!(crate::util::widget_children(&tb.container).is_empty());
 
             let ctx = glib::MainContext::default();
@@ -1729,7 +1170,8 @@ mod tests {
     fn test_taskbar_uses_initial_scale_and_updates_on_scale_change() {
         crate::util::run_gtk_test(|| {
             use crate::config::TaskbarConfig;
-            use crate::niri::{AppState, NiriService, WindowInfo, WorkspaceInfo};
+            use crate::niri::model::{WindowInfo, WorkspaceInfo};
+            use crate::niri::{AppState, NiriService};
             use gtk::prelude::*;
 
             let niri = std::sync::Arc::new(NiriService::new_mock());
@@ -1767,7 +1209,7 @@ mod tests {
                 tx_1x,
                 1,
             );
-            tb_1x.reconcile(&Some("OUT-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_1x.reconcile(&Some("OUT-1".into()), &cfg, &niri, 10);
 
             assert_eq!(tb_1x.active_widgets.borrow().get(&701).unwrap().icon_scale, 1);
             let btn_1x = crate::util::widget_children(&tb_1x.container)
@@ -1793,7 +1235,7 @@ mod tests {
                 tx_2x,
                 2,
             );
-            tb_2x.reconcile(&Some("OUT-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_2x.reconcile(&Some("OUT-1".into()), &cfg, &niri, 10);
 
             assert_eq!(tb_2x.active_widgets.borrow().get(&701).unwrap().icon_scale, 2);
             let btn_2x = crate::util::widget_children(&tb_2x.container)
@@ -1818,7 +1260,7 @@ mod tests {
                 "Changing taskbar scale factor must wake bar reconcile loop"
             );
 
-            tb_1x.reconcile(&Some("OUT-1".into()), &niri.state, &cfg, &niri, 10);
+            tb_1x.reconcile(&Some("OUT-1".into()), &cfg, &niri, 10);
             assert_eq!(tb_1x.active_widgets.borrow().get(&701).unwrap().icon_scale, 2);
             let img_after = btn_1x.child().unwrap().downcast::<gtk::Image>().unwrap();
             assert_eq!(img_after.pixel_size(), 20);
@@ -1832,6 +1274,7 @@ mod tests {
 
     #[test]
     fn test_relative_drag_coords_subtracts_monitor_and_container_offsets() {
+        use crate::config::BarPosition;
         let logical = crate::niri::model::LogicalOutput {
             x: 1920,
             y: 100,
@@ -1839,8 +1282,20 @@ mod tests {
             height: 1440,
             scale: Some(1.0),
         };
-        let (rx, ry) = super::relative_drag_coords(2050.0, 220.0, Some(&logical), (30.0, 10.0));
+        // Left bar: origin at (1920, 100)
+        let (rx, ry) = super::relative_drag_coords(2050.0, 220.0, Some(&logical), BarPosition::Left, 50, (30.0, 10.0));
         assert_eq!((rx, ry), (100.0, 110.0));
-        assert_eq!(super::relative_drag_coords(50.0, 60.0, None, (5.0, 10.0)), (45.0, 50.0));
+        // Right bar: origin at (1920 + 2560 - 50 = 4430, 100)
+        let (rx_r, ry_r) =
+            super::relative_drag_coords(4455.0, 220.0, Some(&logical), BarPosition::Right, 50, (5.0, 10.0));
+        assert_eq!((rx_r, ry_r), (20.0, 110.0));
+        // Bottom bar: origin at (1920, 100 + 1440 - 40 = 1500)
+        let (rx_b, ry_b) =
+            super::relative_drag_coords(2050.0, 1525.0, Some(&logical), BarPosition::Bottom, 40, (30.0, 5.0));
+        assert_eq!((rx_b, ry_b), (100.0, 20.0));
+        assert_eq!(
+            super::relative_drag_coords(50.0, 60.0, None, BarPosition::Left, 50, (5.0, 10.0)),
+            (45.0, 50.0)
+        );
     }
 }

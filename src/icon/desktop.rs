@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 static DESKTOP_ENTRIES: OnceLock<Mutex<Option<HashMap<String, String>>>> = OnceLock::new();
+static XDG_ICON_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
 
 fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -12,6 +13,10 @@ fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
 
 fn desktop_entries() -> &'static Mutex<Option<HashMap<String, String>>> {
     DESKTOP_ENTRIES.get_or_init(|| Mutex::new(None))
+}
+
+fn xdg_icon_path_cache() -> &'static Mutex<HashMap<String, Option<PathBuf>>> {
+    XDG_ICON_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn resolve_data_dirs(user_data: Option<&Path>, xdg_data_dirs: Option<&str>) -> Vec<PathBuf> {
@@ -97,6 +102,8 @@ pub fn parse_desktop_entry_fields(content: &str) -> Option<(String, Option<Strin
     icon.map(|ic| (ic, wm_class, name))
 }
 
+const MAX_DESKTOP_FILE_BYTES: u64 = 256 * 1024;
+
 fn load_desktop_entries() -> HashMap<String, String> {
     use std::io::Read;
     let mut map = HashMap::new();
@@ -114,8 +121,13 @@ fn load_desktop_entries() -> HashMap<String, String> {
                 let path = entry.path();
                 if path.extension().and_then(|s| s.to_str()) == Some("desktop") {
                     buf.clear();
-                    if let Ok(mut file) = fs::File::open(&path) {
-                        if file.read_to_string(&mut buf).is_ok() {
+                    if let Ok(file) = fs::File::open(&path) {
+                        if let Ok(meta) = file.metadata() {
+                            if !meta.is_file() || meta.len() > MAX_DESKTOP_FILE_BYTES {
+                                continue;
+                            }
+                        }
+                        if file.take(MAX_DESKTOP_FILE_BYTES).read_to_string(&mut buf).is_ok() {
                             if let Some((icon_str, startup_wm_class, name)) = parse_desktop_entry_fields(&buf) {
                                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                                     map.entry(stem.to_lowercase()).or_insert_with(|| icon_str.clone());
@@ -145,15 +157,29 @@ pub fn match_app_id_to_icon(app_id: &str, entries: &HashMap<String, String>) -> 
         return resolve_icon_path_or_name(icon_name);
     }
 
-    // 2. Prefix / suffix matches (e.g. org.mozilla.firefox -> firefox)
+    // 2. Prefix / suffix matches (e.g. org.example.App -> app)
     if let Some(last_part) = key.rsplit('.').next() {
-        if let Some(icon_name) = entries.get(last_part) {
-            return resolve_icon_path_or_name(icon_name);
+        if last_part != key {
+            if let Some(icon_name) = entries.get(last_part) {
+                return resolve_icon_path_or_name(icon_name);
+            }
         }
     }
 
     // 3. Fallback: app_id itself might be the icon name
     resolve_icon_path_or_name(app_id)
+}
+
+fn ensure_desktop_entries_loaded() -> Option<HashMap<String, String>> {
+    let already_loaded = {
+        let lock = crate::util::lock(desktop_entries());
+        lock.is_some()
+    };
+    if already_loaded {
+        return None;
+    }
+    // Build the index outside the mutex so early UI lookups don't block on disk I/O.
+    Some(load_desktop_entries())
 }
 
 pub fn find_app_icon(app_id: &str) -> Option<String> {
@@ -165,11 +191,13 @@ pub fn find_app_icon(app_id: &str) -> Option<String> {
             return cached.clone();
         }
     }
-    // Load entries without holding the icon cache lock (fixes
-    // icon_cache -> desktop_entries nesting across filesystem I/O).
+    let prebuilt = ensure_desktop_entries_loaded();
     let res = {
         let mut entries_lock = crate::util::lock(desktop_entries());
-        let entries = entries_lock.get_or_insert_with(load_desktop_entries);
+        let entries = match prebuilt {
+            Some(map) => entries_lock.get_or_insert(map),
+            None => entries_lock.get_or_insert_with(load_desktop_entries),
+        };
         match_app_id_to_icon(app_id, entries)
     };
     {
@@ -186,33 +214,59 @@ pub fn find_app_icon(app_id: &str) -> Option<String> {
 /// Preload desktop entries off the GTK thread at startup.
 pub fn preload_desktop_entries_async() {
     crate::runtime::spawn_blocking(|| {
-        let mut entries_lock = crate::util::lock(desktop_entries());
-        entries_lock.get_or_insert_with(load_desktop_entries);
+        if let Some(map) = ensure_desktop_entries_loaded() {
+            let mut entries_lock = crate::util::lock(desktop_entries());
+            entries_lock.get_or_insert(map);
+        }
     });
 }
 
 pub(crate) fn resolve_icon_path_or_name(icon: &str) -> Option<String> {
-    let path = Path::new(icon);
-    if path.is_absolute() && path.exists() {
-        return Some(icon.to_string());
+    let trimmed = icon.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
+        log_debug!("icon", "Rejecting unsafe icon path/name: {icon:?}");
+        return None;
     }
-
-    // Check pixmaps in data dirs
-    for base in &["/usr/local/share/pixmaps", "/usr/share/pixmaps"] {
-        for ext in &["png", "svg", "xpm"] {
-            let p = PathBuf::from(base).join(format!("{icon}.{ext}"));
-            if p.exists() {
-                return Some(p.to_string_lossy().to_string());
-            }
-        }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return path.is_file().then(|| trimmed.to_string());
     }
-
-    Some(icon.to_string())
+    crate::icon::sanitize_icon_name(trimmed)
 }
 
 pub(crate) fn resolve_xdg_icon(name: &str) -> Option<PathBuf> {
+    const MAX_XDG_CACHE: usize = 512;
     let safe = crate::icon::sanitize_icon_name(name)?;
-    resolve_xdg_icon_in_dirs(&safe, &get_data_dirs())
+    {
+        let cache = crate::util::lock(xdg_icon_path_cache());
+        if let Some(cached) = cache.get(&safe) {
+            return cached.clone();
+        }
+    }
+    let found = resolve_xdg_icon_in_dirs(&safe, &get_data_dirs());
+    {
+        let mut cache = crate::util::lock(xdg_icon_path_cache());
+        if cache.len() >= MAX_XDG_CACHE {
+            cache.clear();
+        }
+        cache.insert(safe, found.clone());
+    }
+    found
+}
+
+/// Fast check (using `.desktop` + cached XDG lookups) whether `app_id` already
+/// resolves to a disk icon without scanning `/proc/<pid>/exe` or `app.asar`.
+pub(crate) fn has_xdg_icon_for_app_id(app_id: &str) -> bool {
+    if let Some(resolved) = find_app_icon(app_id) {
+        let p = Path::new(&resolved);
+        if p.is_absolute() && p.is_file() {
+            return true;
+        }
+        if resolve_xdg_icon(&resolved).is_some() {
+            return true;
+        }
+    }
+    resolve_xdg_icon(app_id).is_some()
 }
 
 const XDG_SIZES: &[&str] = &[
@@ -361,34 +415,34 @@ mod tests {
     #[test]
     fn test_match_app_id_direct() {
         let mut entries = HashMap::new();
-        entries.insert("firefox".to_string(), "firefox-browser".to_string());
-        entries.insert("kitty".to_string(), "kitty".to_string());
+        entries.insert("example-browser".to_string(), "example-browser-icon".to_string());
+        entries.insert("example-term".to_string(), "example-term".to_string());
 
-        let res = match_app_id_to_icon("firefox", &entries);
-        assert_eq!(res, Some("firefox-browser".to_string()));
+        let res = match_app_id_to_icon("example-browser", &entries);
+        assert_eq!(res, Some("example-browser-icon".to_string()));
 
-        let res_case = match_app_id_to_icon("Firefox", &entries);
-        assert_eq!(res_case, Some("firefox-browser".to_string()));
+        let res_case = match_app_id_to_icon("Example-Browser", &entries);
+        assert_eq!(res_case, Some("example-browser-icon".to_string()));
     }
 
     #[test]
     fn test_match_app_id_reverse_dns() {
         let mut entries = HashMap::new();
-        entries.insert("firefox".to_string(), "firefox-browser".to_string());
-        entries.insert("studio".to_string(), "com.obsproject.Studio".to_string());
+        entries.insert("browser".to_string(), "example-browser-icon".to_string());
+        entries.insert("studio".to_string(), "org.example.Studio".to_string());
 
-        let res = match_app_id_to_icon("org.mozilla.firefox", &entries);
-        assert_eq!(res, Some("firefox-browser".to_string()));
+        let res = match_app_id_to_icon("org.example.browser", &entries);
+        assert_eq!(res, Some("example-browser-icon".to_string()));
 
-        let res_obs = match_app_id_to_icon("com.obsproject.Studio", &entries);
-        assert_eq!(res_obs, Some("com.obsproject.Studio".to_string()));
+        let res_studio = match_app_id_to_icon("org.example.Studio", &entries);
+        assert_eq!(res_studio, Some("org.example.Studio".to_string()));
     }
 
     #[test]
     fn test_match_app_id_fallback_when_not_in_entries() {
         let entries = HashMap::new();
-        let res = match_app_id_to_icon("alacritty", &entries);
-        assert_eq!(res, Some("alacritty".to_string()));
+        let res = match_app_id_to_icon("example-term", &entries);
+        assert_eq!(res, Some("example-term".to_string()));
     }
 
     #[test]
@@ -402,20 +456,20 @@ mod tests {
         let sample = "\
 # Comment
 [Desktop Entry]
-Name=Firefox Web Browser
-Name[de]=Firefox Webbrowser
-StartupWMClass=firefox-aurora
-Icon=firefox
-Exec=firefox %u
+Name=Example Web Browser
+Name[de]=Beispiel Webbrowser
+StartupWMClass=example-browser-dev
+Icon=example-browser
+Exec=example-browser %u
 
 [Desktop Action new-window]
 Name=New Window
 Icon=list-add
 ";
         let (icon, wm_class, name) = parse_desktop_entry_fields(sample).expect("must parse Desktop Entry");
-        assert_eq!(icon, "firefox");
-        assert_eq!(wm_class.as_deref(), Some("firefox-aurora"));
-        assert_eq!(name.as_deref(), Some("Firefox Web Browser"));
+        assert_eq!(icon, "example-browser");
+        assert_eq!(wm_class.as_deref(), Some("example-browser-dev"));
+        assert_eq!(name.as_deref(), Some("Example Web Browser"));
     }
 
     #[test]
@@ -484,5 +538,12 @@ Icon=list-add
             home_count, 1,
             "User data dir repeated in XDG_DATA_DIRS must appear once"
         );
+    }
+
+    #[test]
+    fn test_resolve_icon_path_or_name_rejects_path_traversal() {
+        assert_eq!(resolve_icon_path_or_name("../../../../tmp/evil"), None);
+        assert_eq!(resolve_icon_path_or_name("../secret"), None);
+        assert_eq!(resolve_icon_path_or_name("/tmp/../etc/passwd"), None);
     }
 }

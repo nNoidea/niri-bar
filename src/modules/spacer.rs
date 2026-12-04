@@ -1,10 +1,16 @@
-use crate::config::SpacerConfig;
+use crate::config::{AppConfig, SpacerConfig};
 use crate::modules::{BarModule, ModuleCore, ModuleState};
 use gtk::Orientation;
 
 pub struct SpacerModule {
     config: SpacerConfig,
     core: ModuleCore,
+}
+
+impl Drop for SpacerModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
+    }
 }
 
 impl SpacerModule {
@@ -21,12 +27,15 @@ impl BarModule for SpacerModule {
         "spacer"
     }
 
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.spacer
+    }
+
     fn current_state(&self, _orientation: Orientation) -> ModuleState {
         ModuleState {
-            icon: None,
             text: None,
             tooltip: None,
-            css_classes: vec!["module-spacer".to_string()],
+            css_classes: Vec::new(),
         }
     }
 
@@ -66,9 +75,8 @@ mod tests {
         assert!(!default_spacer.is_clickable());
 
         let state = default_spacer.current_state(Orientation::Vertical);
-        assert!(state.icon.is_none());
         assert!(state.text.is_none());
-        assert_eq!(state.css_classes, vec!["module-spacer"]);
+        assert!(state.css_classes.is_empty());
 
         let clickable_spacer = SpacerModule::new(SpacerConfig {
             size: 20,

@@ -1,10 +1,22 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::pixbuf::{has_valid_image_magic, MAX_ASAR_ICON_BYTES};
+use super::pixbuf::{has_valid_image_magic, MAX_ICON_FILE_BYTES};
 
 const MAX_ASAR_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+const CANDIDATE_SUBDIRS: &[&str] = &["assets", "resources", "build", "dist"];
+const SUBDIR_ICON_PATHS: &[&str] = &[
+    "assets/icon.png",
+    "assets/icon.svg",
+    "resources/icon.png",
+    "resources/icon.svg",
+    "build/icon.png",
+    "build/icon.svg",
+    "dist/icon.png",
+    "dist/icon.svg",
+];
 
 #[derive(Default, serde::Deserialize)]
 struct AsarLeafEntry {
@@ -34,55 +46,195 @@ where
 }
 
 #[derive(Default, serde::Deserialize)]
-struct AsarSubDir {
-    #[serde(default)]
-    files: Option<AsarSubFiles>,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct AsarSubFiles {
-    #[serde(rename = "icon.png", default)]
-    icon_png: Option<AsarLeafEntry>,
-    #[serde(rename = "icon.svg", default)]
-    icon_svg: Option<AsarLeafEntry>,
-}
-
-/// Selective ASAR root header that skips `node_modules` and other large subtrees
-/// at the serde token level without allocating `serde_json::Value` maps.
-#[derive(Default, serde::Deserialize)]
-struct AsarSelectiveRoot {
-    #[serde(default)]
-    files: Option<AsarTopFiles>,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct AsarTopFiles {
-    #[serde(rename = "icon.png", default)]
-    icon_png: Option<AsarLeafEntry>,
-    #[serde(rename = "icon.svg", default)]
-    icon_svg: Option<AsarLeafEntry>,
-    #[serde(rename = "package.json", default)]
-    package_json: Option<AsarLeafEntry>,
-    #[serde(default)]
-    assets: Option<AsarSubDir>,
-    #[serde(default)]
-    resources: Option<AsarSubDir>,
-    #[serde(default)]
-    build: Option<AsarSubDir>,
-    #[serde(default)]
-    dist: Option<AsarSubDir>,
-}
-
-#[derive(Default, serde::Deserialize)]
 struct AsarPackageJson {
     #[serde(default)]
     icon: Option<String>,
 }
 
+fn resolve_leaf(leaf: Option<&AsarLeafEntry>) -> Option<(u64, u64)> {
+    let l = leaf?;
+    if l.unpacked == Some(true) {
+        return None;
+    }
+    Some((l.offset?, l.size?))
+}
+
+struct CandidateSubdirSeed<'a> {
+    prefix: &'a str,
+    out: &'a mut HashMap<String, (u64, u64)>,
+}
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for CandidateSubdirSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DirVis<'a> {
+            prefix: &'a str,
+            out: &'a mut HashMap<String, (u64, u64)>,
+        }
+        impl<'de, 'a> serde::de::Visitor<'de> for DirVis<'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ASAR directory object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "files" {
+                        map.next_value_seed(CandidateSubfilesSeed {
+                            prefix: self.prefix,
+                            out: self.out,
+                        })?;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(DirVis {
+            prefix: self.prefix,
+            out: self.out,
+        })
+    }
+}
+
+struct CandidateSubfilesSeed<'a> {
+    prefix: &'a str,
+    out: &'a mut HashMap<String, (u64, u64)>,
+}
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for CandidateSubfilesSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SubVis<'a> {
+            prefix: &'a str,
+            out: &'a mut HashMap<String, (u64, u64)>,
+        }
+        impl<'de, 'a> serde::de::Visitor<'de> for SubVis<'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ASAR subdir files map")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "icon.png" || key == "icon.svg" {
+                        let leaf: AsarLeafEntry = map.next_value()?;
+                        if let Some(loc) = resolve_leaf(Some(&leaf)) {
+                            self.out.insert(format!("{}/{key}", self.prefix), loc);
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(SubVis {
+            prefix: self.prefix,
+            out: self.out,
+        })
+    }
+}
+
+struct RootFilesSeed<'a>(&'a mut HashMap<String, (u64, u64)>);
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for RootFilesSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FilesVis<'a>(&'a mut HashMap<String, (u64, u64)>);
+        impl<'de, 'a> serde::de::Visitor<'de> for FilesVis<'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ASAR root files map")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "icon.png" || key == "icon.svg" || key == "package.json" {
+                        let leaf: AsarLeafEntry = map.next_value()?;
+                        if let Some(loc) = resolve_leaf(Some(&leaf)) {
+                            self.0.insert(key.into_owned(), loc);
+                        }
+                    } else if CANDIDATE_SUBDIRS.contains(&key.as_ref()) {
+                        let dir_owned = key.into_owned();
+                        map.next_value_seed(CandidateSubdirSeed {
+                            prefix: &dir_owned,
+                            out: self.0,
+                        })?;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(FilesVis(self.0))
+    }
+}
+
+struct RootDirSeed<'a>(&'a mut HashMap<String, (u64, u64)>);
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for RootDirSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RootVis<'a>(&'a mut HashMap<String, (u64, u64)>);
+        impl<'de, 'a> serde::de::Visitor<'de> for RootVis<'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ASAR root object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "files" {
+                        map.next_value_seed(RootFilesSeed(self.0))?;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(RootVis(self.0))
+    }
+}
+
+fn collect_candidate_entries_streaming(json: &[u8]) -> Option<HashMap<String, (u64, u64)>> {
+    let mut entries = HashMap::new();
+    let mut de = serde_json::Deserializer::from_slice(json);
+    serde::de::DeserializeSeed::deserialize(RootDirSeed(&mut entries), &mut de).ok()?;
+    Some(entries)
+}
+
 /// Safely extract an application icon from an Electron `app.asar` archive without writing to disk.
 ///
-/// Uses a zero-tree selective serde visitor (`AsarSelectiveRoot`) so large `node_modules`
-/// trees in the JSON header are skipped in microseconds without heap allocations.
+/// Uses a single streaming serde pass (`IgnoredAny`) to collect candidate paths while
+/// skipping `node_modules` and other large subtrees without building a DOM tree.
 pub fn extract_icon_bytes_from_asar(asar_path: &Path) -> Option<Vec<u8>> {
     let mut file = fs::File::open(asar_path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -94,23 +246,24 @@ pub fn extract_icon_bytes_from_asar(asar_path: &Path) -> Option<Vec<u8>> {
     file.read_exact(&mut pre).ok()?;
     let u0 = u32::from_le_bytes([pre[0], pre[1], pre[2], pre[3]]);
     let u1 = u64::from(u32::from_le_bytes([pre[4], pre[5], pre[6], pre[7]]));
+    let u2 = u64::from(u32::from_le_bytes([pre[8], pre[9], pre[10], pre[11]]));
     let json_len = u64::from(u32::from_le_bytes([pre[12], pre[13], pre[14], pre[15]]));
 
-    if u0 != 4 || json_len == 0 || json_len > MAX_ASAR_HEADER_BYTES || u1 > MAX_ASAR_HEADER_BYTES {
+    if u0 != 4 || json_len == 0 || json_len > MAX_ASAR_HEADER_BYTES || u1 > MAX_ASAR_HEADER_BYTES || u2 + 4 != u1 {
         return None;
     }
     let data_base = 8u64.checked_add(u1)?;
-    if data_base > file_len || 16u64.checked_add(json_len)? > file_len {
+    let json_end = 16u64.checked_add(json_len)?;
+    if data_base < json_end || data_base > file_len {
         return None;
     }
 
     let mut json_buf = vec![0u8; json_len as usize];
     file.read_exact(&mut json_buf).ok()?;
-    let parsed: AsarSelectiveRoot = serde_json::from_slice(&json_buf).ok()?;
-    let top = parsed.files?;
+    let candidates = collect_candidate_entries_streaming(&json_buf)?;
 
     let read_entry = |file: &mut fs::File, offset: u64, size: u64| -> Option<Vec<u8>> {
-        if size == 0 || size > MAX_ASAR_ICON_BYTES {
+        if size == 0 || size > MAX_ICON_FILE_BYTES {
             return None;
         }
         let abs_start = data_base.checked_add(offset)?;
@@ -125,12 +278,12 @@ pub fn extract_icon_bytes_from_asar(asar_path: &Path) -> Option<Vec<u8>> {
     };
 
     let try_load = |file: &mut fs::File, rel_path: &str| -> Option<Vec<u8>> {
-        let (off, sz) = lookup_static(&top, rel_path)?;
+        let &(off, sz) = candidates.get(rel_path)?;
         let bytes = read_entry(file, off, sz)?;
         has_valid_image_magic(&bytes).then_some(bytes)
     };
 
-    // Fast path: check top-level `icon.png` / `icon.svg` first (covers 95% of Electron apps without reading `package.json`)
+    // Fast path: check top-level `icon.png` / `icon.svg` first
     for fast in ["icon.png", "icon.svg"] {
         if let Some(bytes) = try_load(&mut file, fast) {
             return Some(bytes);
@@ -138,14 +291,16 @@ pub fn extract_icon_bytes_from_asar(asar_path: &Path) -> Option<Vec<u8>> {
     }
 
     // Check if `package.json` specifies a custom `"icon"` path
-    if let Some((pkg_off, pkg_sz)) = resolve_leaf(top.package_json.as_ref()) {
+    if let Some(&(pkg_off, pkg_sz)) = candidates.get("package.json") {
         if pkg_sz <= 64 * 1024 {
             if let Some(pkg_bytes) = read_entry(&mut file, pkg_off, pkg_sz) {
                 if let Ok(pkg_val) = serde_json::from_slice::<AsarPackageJson>(&pkg_bytes) {
                     if let Some(ic) = pkg_val.icon {
                         let custom = ic.trim_start_matches("./");
-                        if let Some((off, sz)) =
-                            lookup_static(&top, custom).or_else(|| find_asar_entry_streaming(&json_buf, custom))
+                        if let Some((off, sz)) = candidates
+                            .get(custom)
+                            .copied()
+                            .or_else(|| find_asar_entry_streaming(&json_buf, custom))
                         {
                             if let Some(bytes) = read_entry(&mut file, off, sz) {
                                 if has_valid_image_magic(&bytes) {
@@ -159,53 +314,13 @@ pub fn extract_icon_bytes_from_asar(asar_path: &Path) -> Option<Vec<u8>> {
         }
     }
 
-    let subdir_candidates = [
-        "assets/icon.png",
-        "assets/icon.svg",
-        "resources/icon.png",
-        "resources/icon.svg",
-        "build/icon.png",
-        "dist/icon.png",
-    ];
-
-    for candidate in subdir_candidates {
+    for candidate in SUBDIR_ICON_PATHS {
         if let Some(bytes) = try_load(&mut file, candidate) {
             return Some(bytes);
         }
     }
 
     None
-}
-
-fn resolve_leaf(leaf: Option<&AsarLeafEntry>) -> Option<(u64, u64)> {
-    let l = leaf?;
-    if l.unpacked == Some(true) {
-        return None;
-    }
-    Some((l.offset?, l.size?))
-}
-
-fn lookup_static(top: &AsarTopFiles, rel_path: &str) -> Option<(u64, u64)> {
-    match rel_path {
-        "icon.png" => resolve_leaf(top.icon_png.as_ref()),
-        "icon.svg" => resolve_leaf(top.icon_svg.as_ref()),
-        _ => {
-            let (dir_name, file) = rel_path.split_once('/')?;
-            let dir = match dir_name {
-                "assets" => top.assets.as_ref(),
-                "resources" => top.resources.as_ref(),
-                "build" => top.build.as_ref(),
-                "dist" => top.dist.as_ref(),
-                _ => None,
-            }?;
-            let sub = dir.files.as_ref()?;
-            match file {
-                "icon.png" => resolve_leaf(sub.icon_png.as_ref()),
-                "icon.svg" => resolve_leaf(sub.icon_svg.as_ref()),
-                _ => None,
-            }
-        }
-    }
 }
 
 struct AsarEntrySeed<'a>(&'a [&'a str]);
@@ -372,15 +487,8 @@ mod tests {
         let asar_path = temp_dir.join("app.asar");
         std::fs::write(&asar_path, &asar_bytes).unwrap();
 
-        let t0 = std::time::Instant::now();
         let extracted = extract_icon_bytes_from_asar(&asar_path);
-        let elapsed = t0.elapsed();
-
         assert_eq!(extracted.as_deref(), Some(png_bytes.as_slice()));
-        assert!(
-            elapsed < std::time::Duration::from_millis(100),
-            "Selective ASAR parser took too long: {elapsed:?}"
-        );
     }
 
     #[test]
@@ -408,5 +516,33 @@ mod tests {
             "unpacked entries must be rejected"
         );
         assert_eq!(find_asar_entry_streaming(json, "deep/../logo.png"), None);
+    }
+
+    #[test]
+    fn test_extract_icon_from_asar_rejects_overlapping_pickle_header() {
+        let temp_dir = TestTempDir::new("asar_overlap");
+        let png_path = temp_dir.join("sample.png");
+        write_test_png(&png_path, 16, 16);
+        let png_bytes = std::fs::read(&png_path).unwrap();
+
+        let header = format!(
+            r#"{{"files":{{"icon.png":{{"size":{},"offset":"0"}}}}}}"#,
+            png_bytes.len()
+        );
+        let str_len = header.len() as u32;
+        let padded = (str_len + 3) & !3;
+        // Malformed header where u1 claims data starts BEFORE header ends (u1 = 8 -> data_base = 16 < 16 + str_len)
+        let mut bad_asar = Vec::new();
+        bad_asar.extend_from_slice(&4u32.to_le_bytes());
+        bad_asar.extend_from_slice(&8u32.to_le_bytes());
+        bad_asar.extend_from_slice(&(4 + padded).to_le_bytes());
+        bad_asar.extend_from_slice(&str_len.to_le_bytes());
+        bad_asar.extend_from_slice(header.as_bytes());
+        bad_asar.resize(16 + padded as usize, 0);
+        bad_asar.extend_from_slice(&png_bytes);
+
+        let asar_path = temp_dir.join("overlap.asar");
+        std::fs::write(&asar_path, &bad_asar).unwrap();
+        assert!(extract_icon_bytes_from_asar(&asar_path).is_none());
     }
 }

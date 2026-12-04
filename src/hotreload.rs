@@ -105,8 +105,7 @@ fn apply_config_reload(
     };
 
     *cfg = new_config.clone();
-    mods.shutdown();
-    *mods = crate::modules::SharedModules::new(&new_config);
+    mods.reload(&new_config);
     let old_bars: Vec<BarWindow> = bars.drain(..).collect();
     drop(bars);
     drop(mods);
@@ -116,12 +115,15 @@ fn apply_config_reload(
     update_error_slot(ctx, false, warning, false);
 
     if !old_bars.is_empty() {
-        ctx.niri.drag.cancel_active();
-        crate::niri::drag::reset_all_cursors_and_overlay(None);
-        for b in old_bars {
+        crate::niri::drag::cancel_and_cleanup_drag(&ctx.niri.drag, None);
+        for b in &old_bars {
             b.window.set_visible(false);
-            b.window.close();
         }
+        glib::idle_add_local_once(move || {
+            for b in old_bars {
+                b.window.close();
+            }
+        });
     }
     sched();
 }

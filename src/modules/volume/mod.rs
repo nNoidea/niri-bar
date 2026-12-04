@@ -1,11 +1,10 @@
 mod pulse;
 
 use gtk::Orientation;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::{resolve_level, VolumeConfig};
+use crate::config::{resolve_level, AppConfig, VolumeConfig};
 use crate::modules::{poll_backoff, BarModule, ModuleCore, ModuleState, MouseButton, ScrollDirection};
 pub use pulse::PulseAction;
 use pulse::PulseSession;
@@ -28,15 +27,50 @@ pub struct SinkInfo {
     pub sink_type: SinkType,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeState {
+    pub volume: u32,
+    pub is_muted: bool,
+    pub sink: SinkInfo,
+}
+
+/// Coalesce queued PulseAudio commands before sending them over the wire.
+///
+/// Rapid scroll/mute gestures can queue multiple redundant commands while a
+/// round-trip is in flight; collapsing them prevents stale bursts without
+/// losing a user's mute after scrolling (`SetVolumeAndUnmute` + `SetMute`).
+pub fn coalesce_pulse_actions(first: PulseAction, rest: impl IntoIterator<Item = PulseAction>) -> Vec<PulseAction> {
+    let mut out = vec![first];
+    for action in rest {
+        match (out.last_mut(), action) {
+            (Some(last @ PulseAction::SetVolumeAndUnmute(_)), next @ PulseAction::SetVolumeAndUnmute(_)) => {
+                *last = next;
+            }
+            (Some(last @ PulseAction::SetMute(_)), next @ PulseAction::SetMute(_)) => {
+                *last = next;
+            }
+            (Some(last @ PulseAction::SetMute(_)), next @ PulseAction::SetVolumeAndUnmute(_)) => {
+                *last = next;
+            }
+            (_, next) => out.push(next),
+        }
+    }
+    out
+}
+
 pub struct VolumeModule {
     config: VolumeConfig,
-    current_vol: Arc<AtomicU32>,
-    is_muted: Arc<AtomicBool>,
-    current_sink: Arc<Mutex<SinkInfo>>,
+    state: Arc<Mutex<Option<VolumeState>>>,
     cmd_tx: async_channel::Sender<PulseAction>,
     #[cfg(test)]
     cmd_rx: async_channel::Receiver<PulseAction>,
     core: ModuleCore,
+}
+
+impl Drop for VolumeModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
+    }
 }
 
 impl VolumeModule {
@@ -46,19 +80,11 @@ impl VolumeModule {
 
     pub fn new_with_worker(config: VolumeConfig, start_worker: bool) -> Self {
         let core = ModuleCore::new();
-        let current_vol = Arc::new(AtomicU32::new(50));
-        let is_muted = Arc::new(AtomicBool::new(false));
-        let current_sink = Arc::new(Mutex::new(SinkInfo {
-            name: "@DEFAULT_SINK@".to_string(),
-            description: "Default Output".to_string(),
-            sink_type: SinkType::Speaker,
-        }));
+        let state: Arc<Mutex<Option<VolumeState>>> = Arc::new(Mutex::new(None));
         let (cmd_tx, cmd_rx) = async_channel::bounded(32);
 
         if start_worker {
-            let cur_vol = Arc::clone(&current_vol);
-            let cur_muted = Arc::clone(&is_muted);
-            let cur_sink = Arc::clone(&current_sink);
+            let st_worker = Arc::clone(&state);
             let core_worker = core.clone();
             let cfg = config.clone();
             #[cfg(test)]
@@ -89,16 +115,7 @@ impl VolumeModule {
                     match stream_res {
                         Ok(stream) => {
                             fail_streak = 0;
-                            Self::run_pulse_session(
-                                stream,
-                                &worker_rx,
-                                &core_worker,
-                                &cfg,
-                                &cur_vol,
-                                &cur_muted,
-                                &cur_sink,
-                            )
-                            .await;
+                            Self::run_pulse_session(stream, &worker_rx, &core_worker, &cfg, &st_worker).await;
                         }
                         Err(e) => {
                             if fail_streak == 0 {
@@ -121,9 +138,7 @@ impl VolumeModule {
 
         Self {
             config,
-            current_vol,
-            is_muted,
-            current_sink,
+            state,
             cmd_tx,
             #[cfg(test)]
             cmd_rx,
@@ -136,9 +151,7 @@ impl VolumeModule {
         cmd_rx: &async_channel::Receiver<PulseAction>,
         core: &ModuleCore,
         cfg: &VolumeConfig,
-        cur_vol: &Arc<AtomicU32>,
-        cur_muted: &Arc<AtomicBool>,
-        cur_sink: &Arc<Mutex<SinkInfo>>,
+        state: &Arc<Mutex<Option<VolumeState>>>,
     ) {
         let mut session = tokio::select! {
             biased;
@@ -157,11 +170,10 @@ impl VolumeModule {
             () = core.wait_stopped() => return,
             res = session.fetch_state() => res,
         };
-        if let Ok((vol, muted, sink)) = init_fetch {
-            cur_vol.store(vol, Ordering::Relaxed);
-            cur_muted.store(muted, Ordering::Relaxed);
-            *crate::util::lock(cur_sink) = sink.clone();
-            core.broadcast(|orient| Self::format_state_with_config(cfg, vol, muted, &sink, orient));
+        if let Ok((volume, is_muted, sink)) = init_fetch {
+            let st = VolumeState { volume, is_muted, sink };
+            *crate::util::lock(state) = Some(st.clone());
+            core.broadcast(|orient| Self::format_state_with_config(cfg, st.volume, st.is_muted, &st.sink, orient));
         }
 
         let mut suppress_until: Option<tokio::time::Instant> = None;
@@ -176,7 +188,7 @@ impl VolumeModule {
                 session.pending_event = false;
                 if suppress_until.is_some_and(|t| tokio::time::Instant::now() < t) {
                     pending_refresh = true;
-                } else if !Self::refresh_and_apply(&mut session, core, cfg, cur_vol, cur_muted, cur_sink, true).await {
+                } else if !Self::refresh_and_apply(&mut session, core, cfg, state, true).await {
                     break;
                 }
                 continue;
@@ -197,14 +209,15 @@ impl VolumeModule {
 
                 action_res = cmd_rx.recv() => {
                     let Ok(first_action) = action_res else { break };
-                    let mut cycled_sink = matches!(first_action, PulseAction::CycleSink);
-                    if let Err(e) = session.handle_action(first_action).await {
-                        log_debug!("volume", "PulseAudio command failed: {e}");
-                        break;
-                    }
+                    let mut rest = Vec::new();
                     while let Ok(more) = cmd_rx.try_recv() {
-                        cycled_sink |= matches!(more, PulseAction::CycleSink);
-                        if let Err(e) = session.handle_action(more).await {
+                        rest.push(more);
+                    }
+                    let actions = coalesce_pulse_actions(first_action, rest);
+                    let mut cycled_sink = false;
+                    for act in actions {
+                        cycled_sink |= matches!(act, PulseAction::CycleSink);
+                        if let Err(e) = session.handle_action(act).await {
                             log_debug!("volume", "PulseAudio command failed: {e}");
                             break 'session_loop;
                         }
@@ -212,7 +225,7 @@ impl VolumeModule {
                     if cycled_sink {
                         suppress_until = None;
                         pending_refresh = false;
-                        if !Self::refresh_and_apply(&mut session, core, cfg, cur_vol, cur_muted, cur_sink, false).await {
+                        if !Self::refresh_and_apply(&mut session, core, cfg, state, false).await {
                             break;
                         }
                     } else {
@@ -227,7 +240,7 @@ impl VolumeModule {
                     suppress_until = None;
                     if pending_refresh {
                         pending_refresh = false;
-                        if !Self::refresh_and_apply(&mut session, core, cfg, cur_vol, cur_muted, cur_sink, false).await {
+                        if !Self::refresh_and_apply(&mut session, core, cfg, state, false).await {
                             break;
                         }
                     }
@@ -238,7 +251,7 @@ impl VolumeModule {
                         Ok(()) => {
                             if suppress_until.is_some_and(|t| tokio::time::Instant::now() < t) {
                                 pending_refresh = true;
-                            } else if !Self::refresh_and_apply(&mut session, core, cfg, cur_vol, cur_muted, cur_sink, true).await {
+                            } else if !Self::refresh_and_apply(&mut session, core, cfg, state, true).await {
                                 break;
                             }
                         }
@@ -258,36 +271,31 @@ impl VolumeModule {
         session: &mut PulseSession,
         core: &ModuleCore,
         cfg: &VolumeConfig,
-        cur_vol: &Arc<AtomicU32>,
-        cur_muted: &Arc<AtomicBool>,
-        cur_sink: &Arc<Mutex<SinkInfo>>,
+        state: &Arc<Mutex<Option<VolumeState>>>,
         auto_unmute_on_vol_change: bool,
     ) -> bool {
-        let (vol, mut muted, new_sink) = match session.fetch_state().await {
-            Ok(state) => state,
+        let (volume, mut is_muted, sink) = match session.fetch_state().await {
+            Ok(st) => st,
             Err(e) => {
                 log_debug!("volume", "Failed to read PulseAudio state: {e}");
                 return false;
             }
         };
 
-        let old_vol = cur_vol.load(Ordering::Relaxed);
-        let old_muted = cur_muted.load(Ordering::Relaxed);
-        let sink_changed = {
-            let guard = crate::util::lock(cur_sink);
-            *guard != new_sink
-        };
-
-        if auto_unmute_on_vol_change && old_muted && muted && vol != old_vol && !sink_changed {
-            let _ = session.set_default_mute(false).await;
-            muted = false;
+        let old = crate::util::lock(state).clone();
+        if let Some(ref prev) = old {
+            if auto_unmute_on_vol_change && prev.is_muted && is_muted && volume != prev.volume && sink == prev.sink {
+                let _ = session.set_default_mute(false).await;
+                is_muted = false;
+            }
         }
 
-        if vol != old_vol || muted != old_muted || sink_changed {
-            cur_vol.store(vol, Ordering::Relaxed);
-            cur_muted.store(muted, Ordering::Relaxed);
-            *crate::util::lock(cur_sink) = new_sink.clone();
-            core.broadcast(|orient| Self::format_state_with_config(cfg, vol, muted, &new_sink, orient));
+        let next = VolumeState { volume, is_muted, sink };
+        if old.as_ref() != Some(&next) {
+            *crate::util::lock(state) = Some(next.clone());
+            core.broadcast(|orient| {
+                Self::format_state_with_config(cfg, next.volume, next.is_muted, &next.sink, orient)
+            });
         }
         true
     }
@@ -330,8 +338,7 @@ impl VolumeModule {
             || desc_lower.contains("headphone")
             || desc_lower.contains("earphone")
             || desc_lower.contains("buds")
-            || desc_lower.contains("airpod")
-            || desc_lower.contains("wh-1000");
+            || desc_lower.contains("airpod");
 
         let is_hdmi = name_lower.contains("hdmi")
             || desc_lower.contains("hdmi")
@@ -351,7 +358,7 @@ impl VolumeModule {
         }
     }
 
-    pub fn adapt_icon_for_sink(formatted: &str, _volume: u32, _is_muted: bool, sink_type: SinkType) -> String {
+    pub fn adapt_icon_for_sink(formatted: &str, sink_type: SinkType) -> String {
         let speaker_icons = ["", "", ""];
         let target_icon = match sink_type {
             SinkType::Bluetooth | SinkType::Headphones | SinkType::Headset => "󰋋",
@@ -388,7 +395,7 @@ impl VolumeModule {
         let (mut formatted, threshold_opt) = resolve_level(levels_map, volume, special);
 
         if custom_levels.is_none() {
-            formatted = Self::adapt_icon_for_sink(&formatted, volume, is_muted, sink.sink_type);
+            formatted = Self::adapt_icon_for_sink(&formatted, sink.sink_type);
         }
 
         if is_muted || volume == 0 {
@@ -425,19 +432,15 @@ impl VolumeModule {
         let tooltip = format!("[{type_label}] {desc}", desc = sink.description);
 
         ModuleState {
-            icon: None,
             text: Some(formatted),
             tooltip: Some(tooltip),
             css_classes,
         }
     }
 
-    fn dispatch_immediate_update(&self) {
-        let vol = self.current_vol.load(Ordering::Relaxed);
-        let muted = self.is_muted.load(Ordering::Relaxed);
-        let sink = crate::util::lock(&self.current_sink).clone();
+    fn dispatch_immediate_update(&self, st: &VolumeState) {
         self.core
-            .broadcast(|orient| Self::format_state_with_config(&self.config, vol, muted, &sink, orient));
+            .broadcast(|orient| Self::format_state_with_config(&self.config, st.volume, st.is_muted, &st.sink, orient));
     }
 }
 
@@ -446,15 +449,28 @@ impl BarModule for VolumeModule {
         "volume"
     }
 
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.volume
+    }
+
+    fn supports_scroll(&self) -> bool {
+        true
+    }
+
     fn current_state(&self, orientation: Orientation) -> ModuleState {
-        let vol = self.current_vol.load(Ordering::Relaxed);
-        let muted = self.is_muted.load(Ordering::Relaxed);
-        let sink = crate::util::lock(&self.current_sink).clone();
-        Self::format_state_with_config(&self.config, vol, muted, &sink, orientation)
+        let guard = crate::util::lock(&self.state);
+        match guard.as_ref() {
+            Some(st) => Self::format_state_with_config(&self.config, st.volume, st.is_muted, &st.sink, orientation),
+            None => ModuleState::default(),
+        }
     }
 
     fn core(&self) -> &ModuleCore {
         &self.core
+    }
+
+    fn click_commands(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+        self.config.click.commands()
     }
 
     fn handle_click(&self, button: MouseButton) {
@@ -463,27 +479,27 @@ impl BarModule for VolumeModule {
         }
         match button {
             MouseButton::Left => {
-                let cur_vol = self.current_vol.load(Ordering::Relaxed);
-                let is_muted = self.is_muted.load(Ordering::Relaxed);
-
-                if cur_vol == 0 {
-                    let step = if self.config.step == 0 { 10 } else { self.config.step };
-                    let max_vol = if self.config.max_volume == 0 {
-                        100
+                let (updated, action) = {
+                    let mut guard = crate::util::lock(&self.state);
+                    let Some(ref mut st) = *guard else { return };
+                    if st.volume == 0 {
+                        let step = if self.config.step == 0 { 10 } else { self.config.step };
+                        let max_vol = if self.config.max_volume == 0 {
+                            100
+                        } else {
+                            self.config.max_volume
+                        };
+                        let target_vol = step.min(max_vol);
+                        st.volume = target_vol;
+                        st.is_muted = false;
+                        (st.clone(), PulseAction::SetVolumeAndUnmute(target_vol))
                     } else {
-                        self.config.max_volume
-                    };
-                    let target_vol = step.min(max_vol);
-                    self.current_vol.store(target_vol, Ordering::Relaxed);
-                    self.is_muted.store(false, Ordering::Relaxed);
-                    self.dispatch_immediate_update();
-                    let _ = self.cmd_tx.try_send(PulseAction::SetVolumeAndUnmute(target_vol));
-                } else {
-                    let new_muted = !is_muted;
-                    self.is_muted.store(new_muted, Ordering::Relaxed);
-                    self.dispatch_immediate_update();
-                    let _ = self.cmd_tx.try_send(PulseAction::SetMute(new_muted));
-                }
+                        st.is_muted = !st.is_muted;
+                        (st.clone(), PulseAction::SetMute(st.is_muted))
+                    }
+                };
+                self.dispatch_immediate_update(&updated);
+                let _ = self.cmd_tx.try_send(action);
             }
             MouseButton::Right => {
                 let _ = self.cmd_tx.try_send(PulseAction::CycleSink);
@@ -493,12 +509,17 @@ impl BarModule for VolumeModule {
     }
 
     fn handle_scroll(&self, direction: ScrollDirection) {
-        let cur_vol = self.current_vol.load(Ordering::Relaxed);
-        let target_vol = Self::compute_scroll_volume(cur_vol, self.config.step, self.config.max_volume, direction);
-        self.current_vol.store(target_vol, Ordering::Relaxed);
-        self.is_muted.store(false, Ordering::Relaxed);
-        self.dispatch_immediate_update();
-        let _ = self.cmd_tx.try_send(PulseAction::SetVolumeAndUnmute(target_vol));
+        let updated = {
+            let mut guard = crate::util::lock(&self.state);
+            let Some(ref mut st) = *guard else { return };
+            let target_vol =
+                Self::compute_scroll_volume(st.volume, self.config.step, self.config.max_volume, direction);
+            st.volume = target_vol;
+            st.is_muted = false;
+            st.clone()
+        };
+        self.dispatch_immediate_update(&updated);
+        let _ = self.cmd_tx.try_send(PulseAction::SetVolumeAndUnmute(updated.volume));
     }
 
     fn is_clickable(&self) -> bool {
@@ -591,25 +612,25 @@ mod tests {
         let config = VolumeConfig::default();
 
         // Bluetooth headset
-        let bt = SinkInfo::bluetooth_headset("bluez_sink", "Pixel Buds Pro 2");
+        let bt = SinkInfo::bluetooth_headset("bluez_sink", "Example BT Buds");
         let s_bt = VolumeModule::format_state_with_config(&config, 80, false, &bt, Orientation::Vertical);
         assert_eq!(s_bt.text.as_deref(), Some("󰋋\n80%"));
         assert!(s_bt.css_classes.contains(&"sink-bluetooth".to_string()));
         assert!(s_bt.css_classes.contains(&"sink-headphones".to_string()));
-        assert_eq!(s_bt.tooltip.as_deref(), Some("[Bluetooth] Pixel Buds Pro 2"));
+        assert_eq!(s_bt.tooltip.as_deref(), Some("[Bluetooth] Example BT Buds"));
 
         // Bluetooth muted
         let s_bt_mut = VolumeModule::format_state_with_config(&config, 80, true, &bt, Orientation::Vertical);
         assert_eq!(s_bt_mut.text.as_deref(), Some("󰋋\nM"));
 
         // Wired Headphones
-        let hp = SinkInfo::headphones("alsa_hp", "Audio Technica M50x");
+        let hp = SinkInfo::headphones("alsa_hp", "Studio Headphones");
         let s_hp = VolumeModule::format_state_with_config(&config, 65, false, &hp, Orientation::Vertical);
         assert_eq!(s_hp.text.as_deref(), Some("󰋋\n65%"));
         assert!(s_hp.css_classes.contains(&"sink-headphones".to_string()));
 
         // HDMI
-        let hdmi = SinkInfo::hdmi("alsa_hdmi", "LG TV HDMI");
+        let hdmi = SinkInfo::hdmi("alsa_hdmi", "External Display HDMI");
         let s_hdmi = VolumeModule::format_state_with_config(&config, 50, false, &hdmi, Orientation::Vertical);
         assert_eq!(s_hdmi.text.as_deref(), Some("󰍹\n50%"));
         assert!(s_hdmi.css_classes.contains(&"sink-hdmi".to_string()));
@@ -627,7 +648,7 @@ mod tests {
             ..Default::default()
         };
 
-        let bt = SinkInfo::bluetooth_headset("bluez_sink", "Pixel Buds Pro 2");
+        let bt = SinkInfo::bluetooth_headset("bluez_sink", "Example BT Buds");
         let s_bt = VolumeModule::format_state_with_config(&config, 75, false, &bt, Orientation::Vertical);
         assert_eq!(s_bt.text.as_deref(), Some("󰂯\n75%"));
 
@@ -636,30 +657,83 @@ mod tests {
     }
 
     #[test]
+    fn test_volume_initial_state_before_fetch_is_hidden() {
+        let module = VolumeModule::new_with_worker(VolumeConfig::default(), false);
+        assert!(
+            module.current_state(Orientation::Vertical).text.is_none(),
+            "Volume module must stay hidden until first real PulseAudio reading arrives"
+        );
+    }
+
+    #[test]
+    fn test_coalesce_pulse_actions() {
+        assert_eq!(
+            coalesce_pulse_actions(
+                PulseAction::SetVolumeAndUnmute(20),
+                [PulseAction::SetVolumeAndUnmute(30), PulseAction::SetVolumeAndUnmute(45)]
+            ),
+            vec![PulseAction::SetVolumeAndUnmute(45)]
+        );
+        assert_eq!(
+            coalesce_pulse_actions(
+                PulseAction::SetMute(true),
+                [PulseAction::SetMute(false), PulseAction::SetMute(true)]
+            ),
+            vec![PulseAction::SetMute(true)]
+        );
+        assert_eq!(
+            coalesce_pulse_actions(PulseAction::SetMute(true), [PulseAction::SetVolumeAndUnmute(55)]),
+            vec![PulseAction::SetVolumeAndUnmute(55)]
+        );
+        assert_eq!(
+            coalesce_pulse_actions(PulseAction::SetVolumeAndUnmute(55), [PulseAction::SetMute(true)]),
+            vec![PulseAction::SetVolumeAndUnmute(55), PulseAction::SetMute(true)]
+        );
+    }
+
+    #[test]
     fn test_volume_click_and_scroll_behavior() {
         let config = VolumeConfig::default();
         let module = VolumeModule::new(config);
 
         // When volume is 0, clicking left should set volume to step (10) and un-mute
-        module.current_vol.store(0, Ordering::Relaxed);
-        module.is_muted.store(true, Ordering::Relaxed);
+        *crate::util::lock(&module.state) = Some(VolumeState {
+            volume: 0,
+            is_muted: true,
+            sink: SinkInfo::speaker(),
+        });
         module.handle_click(MouseButton::Left);
-        assert_eq!(module.current_vol.load(Ordering::Relaxed), 10);
-        assert!(!module.is_muted.load(Ordering::Relaxed));
+        {
+            let guard = crate::util::lock(&module.state);
+            let st = guard.as_ref().unwrap();
+            assert_eq!(st.volume, 10);
+            assert!(!st.is_muted);
+        }
         assert_eq!(module.cmd_rx.try_recv().ok(), Some(PulseAction::SetVolumeAndUnmute(10)));
 
         // When volume is 50, clicking left should toggle mute while preserving volume 50
-        module.current_vol.store(50, Ordering::Relaxed);
-        module.is_muted.store(false, Ordering::Relaxed);
+        *crate::util::lock(&module.state) = Some(VolumeState {
+            volume: 50,
+            is_muted: false,
+            sink: SinkInfo::speaker(),
+        });
         module.handle_click(MouseButton::Left);
-        assert_eq!(module.current_vol.load(Ordering::Relaxed), 50);
-        assert!(module.is_muted.load(Ordering::Relaxed));
+        {
+            let guard = crate::util::lock(&module.state);
+            let st = guard.as_ref().unwrap();
+            assert_eq!(st.volume, 50);
+            assert!(st.is_muted);
+        }
         assert_eq!(module.cmd_rx.try_recv().ok(), Some(PulseAction::SetMute(true)));
 
         // Clicking left again un-mutes and retains volume 50
         module.handle_click(MouseButton::Left);
-        assert_eq!(module.current_vol.load(Ordering::Relaxed), 50);
-        assert!(!module.is_muted.load(Ordering::Relaxed));
+        {
+            let guard = crate::util::lock(&module.state);
+            let st = guard.as_ref().unwrap();
+            assert_eq!(st.volume, 50);
+            assert!(!st.is_muted);
+        }
         assert_eq!(module.cmd_rx.try_recv().ok(), Some(PulseAction::SetMute(false)));
 
         // Right click cycles sink
@@ -667,10 +741,14 @@ mod tests {
         assert_eq!(module.cmd_rx.try_recv().ok(), Some(PulseAction::CycleSink));
 
         // Scroll up increases volume and unmutes
-        module.is_muted.store(true, Ordering::Relaxed);
+        crate::util::lock(&module.state).as_mut().unwrap().is_muted = true;
         module.handle_scroll(ScrollDirection::Up);
-        assert_eq!(module.current_vol.load(Ordering::Relaxed), 60);
-        assert!(!module.is_muted.load(Ordering::Relaxed));
+        {
+            let guard = crate::util::lock(&module.state);
+            let st = guard.as_ref().unwrap();
+            assert_eq!(st.volume, 60);
+            assert!(!st.is_muted);
+        }
         assert_eq!(module.cmd_rx.try_recv().ok(), Some(PulseAction::SetVolumeAndUnmute(60)));
 
         // Middle click with default config (None) is a no-op
@@ -701,122 +779,174 @@ mod tests {
         );
     }
 
+    async fn run_mock_pulse_server(
+        mut server_sock: tokio::net::UnixStream,
+        sink_vol_pct: u32,
+        sink_muted: bool,
+        on_unmute: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        let ver = protocol::MAX_VERSION;
+        let mut hdr = [0u8; protocol::DESCRIPTOR_SIZE];
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+
+        while server_sock.read_exact(&mut hdr).await.is_ok() {
+            let desc = protocol::read_descriptor(&mut &hdr[..]).expect("parse desc");
+            buf.resize(protocol::DESCRIPTOR_SIZE + desc.length as usize, 0);
+            buf[..protocol::DESCRIPTOR_SIZE].copy_from_slice(&hdr);
+            if server_sock
+                .read_exact(&mut buf[protocol::DESCRIPTOR_SIZE..])
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let (seq, cmd) = protocol::read_command_message(&mut &buf[..], ver).expect("parse cmd");
+            out.clear();
+            match cmd {
+                protocol::Command::Auth(_) => {
+                    protocol::write_reply_message(
+                        &mut out,
+                        seq,
+                        &protocol::AuthReply {
+                            version: ver,
+                            use_shm: false,
+                            use_memfd: false,
+                        },
+                        ver,
+                    )
+                    .expect("auth reply");
+                }
+                protocol::Command::SetClientName(_) => {
+                    protocol::write_reply_message(&mut out, seq, &protocol::SetClientNameReply { client_id: 1 }, ver)
+                        .expect("name reply");
+                }
+                protocol::Command::SetSinkMute(req) => {
+                    if !req.mute {
+                        if let Some(flag) = on_unmute.as_ref() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    protocol::write_ack_message(&mut out, seq).expect("ack");
+                }
+                protocol::Command::Subscribe(_)
+                | protocol::Command::SetSinkVolume(_)
+                | protocol::Command::SetDefaultSink(_) => {
+                    protocol::write_ack_message(&mut out, seq).expect("ack");
+                }
+                protocol::Command::GetServerInfo => {
+                    let srv = protocol::ServerInfo {
+                        default_sink_name: Some(c"alsa_output.speaker".to_owned()),
+                        ..Default::default()
+                    };
+                    protocol::write_reply_message(&mut out, seq, &srv, ver).expect("srv reply");
+                }
+                protocol::Command::GetSinkInfoList => {
+                    let mut sink = protocol::SinkInfo::new_dummy(1);
+                    sink.name = c"alsa_output.speaker".to_owned();
+                    sink.description = Some(c"Speaker".to_owned());
+                    sink.cvolume = VolumeModule::pct_to_channel_volume(sink_vol_pct, 2);
+                    sink.muted = sink_muted;
+                    let sinks: protocol::SinkInfoList = vec![sink];
+                    protocol::write_reply_message(&mut out, seq, &sinks, ver).expect("sinks reply");
+                }
+                _ => break,
+            }
+            if server_sock.write_all(&out).await.is_err() {
+                break;
+            }
+        }
+    }
+
     #[test]
     fn test_run_pulse_session_spam_mute_does_not_clobber_optimistic_state() {
         crate::runtime::handle().block_on(async move {
-            let (client_sock, mut server_sock) =
+            let (client_sock, server_sock) =
                 tokio::net::UnixStream::pair().expect("UnixStream::pair must succeed in tests");
 
-            // Mock a pipewire-pulse server where GetSinkInfoList lags behind SetSinkMute ACKs
-            let server_task = crate::runtime::spawn(async move {
-                let ver = protocol::MAX_VERSION;
-                let mut hdr = [0u8; protocol::DESCRIPTOR_SIZE];
-                let mut buf = Vec::new();
-                let mut out = Vec::new();
-
-                while server_sock.read_exact(&mut hdr).await.is_ok() {
-                    let desc = protocol::read_descriptor(&mut &hdr[..]).expect("parse desc");
-                    buf.resize(protocol::DESCRIPTOR_SIZE + desc.length as usize, 0);
-                    buf[..protocol::DESCRIPTOR_SIZE].copy_from_slice(&hdr);
-                    if server_sock
-                        .read_exact(&mut buf[protocol::DESCRIPTOR_SIZE..])
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let (seq, cmd) = protocol::read_command_message(&mut &buf[..], ver).expect("parse cmd");
-                    out.clear();
-                    match cmd {
-                        protocol::Command::Auth(_) => {
-                            protocol::write_reply_message(
-                                &mut out,
-                                seq,
-                                &protocol::AuthReply {
-                                    version: ver,
-                                    use_shm: false,
-                                    use_memfd: false,
-                                },
-                                ver,
-                            )
-                            .expect("auth reply");
-                        }
-                        protocol::Command::SetClientName(_) => {
-                            protocol::write_reply_message(
-                                &mut out,
-                                seq,
-                                &protocol::SetClientNameReply { client_id: 1 },
-                                ver,
-                            )
-                            .expect("name reply");
-                        }
-                        protocol::Command::Subscribe(_)
-                        | protocol::Command::SetSinkMute(_)
-                        | protocol::Command::SetSinkVolume(_)
-                        | protocol::Command::SetDefaultSink(_) => {
-                            protocol::write_ack_message(&mut out, seq).expect("ack");
-                        }
-                        protocol::Command::GetServerInfo => {
-                            let srv = protocol::ServerInfo {
-                                default_sink_name: Some(c"alsa_output.speaker".to_owned()),
-                                ..Default::default()
-                            };
-                            protocol::write_reply_message(&mut out, seq, &srv, ver).expect("srv reply");
-                        }
-                        protocol::Command::GetSinkInfoList => {
-                            // Simulate pipewire-pulse returning stale muted=false right after SetSinkMute ACK
-                            let mut sink = protocol::SinkInfo::new_dummy(1);
-                            sink.name = c"alsa_output.speaker".to_owned();
-                            sink.cvolume = VolumeModule::pct_to_channel_volume(50, 2);
-                            sink.muted = false;
-                            let sinks: protocol::SinkInfoList = vec![sink];
-                            protocol::write_reply_message(&mut out, seq, &sinks, ver).expect("sinks reply");
-                        }
-                        _ => break,
-                    }
-                    if server_sock.write_all(&out).await.is_err() {
-                        break;
-                    }
-                }
-            });
+            // Mock a pipewire-pulse server where GetSinkInfoList lags behind SetSinkMute ACKs.
+            let server_task = crate::runtime::spawn(run_mock_pulse_server(server_sock, 50, false, None));
 
             let module = VolumeModule::new_with_worker(VolumeConfig::default(), false);
             let cmd_rx = module.cmd_rx.clone();
             let core = module.core.clone();
             let cfg = module.config.clone();
-            let cur_vol = Arc::clone(&module.current_vol);
-            let cur_muted = Arc::clone(&module.is_muted);
-            let cur_sink = Arc::clone(&module.current_sink);
+            let st_worker = Arc::clone(&module.state);
 
             let session_task = crate::runtime::spawn(async move {
-                VolumeModule::run_pulse_session(client_sock, &cmd_rx, &core, &cfg, &cur_vol, &cur_muted, &cur_sink)
-                    .await;
+                VolumeModule::run_pulse_session(client_sock, &cmd_rx, &core, &cfg, &st_worker).await;
             });
 
             // Wait briefly for initial handshake + state fetch
             tokio::time::sleep(Duration::from_millis(20)).await;
-            assert!(!module.is_muted.load(Ordering::Relaxed));
+            assert!(
+                !crate::util::lock(&module.state).as_ref().unwrap().is_muted,
+                "Initial fetch must populate unmuted state"
+            );
 
             // Click 1: should mute -> true, and NOT be reverted to false by a premature post-ACK GetSinkInfoList!
             module.handle_click(MouseButton::Left);
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(
-                module.is_muted.load(Ordering::Relaxed),
+                crate::util::lock(&module.state).as_ref().unwrap().is_muted,
                 "Optimistic mute state was clobbered by stale post-ACK GetSinkInfoList!"
             );
 
             // Click 2: should unmute -> false
             module.handle_click(MouseButton::Left);
             tokio::time::sleep(Duration::from_millis(20)).await;
-            assert!(!module.is_muted.load(Ordering::Relaxed));
+            assert!(!crate::util::lock(&module.state).as_ref().unwrap().is_muted);
 
             // Click 3: should mute -> true
             module.handle_click(MouseButton::Left);
             tokio::time::sleep(Duration::from_millis(20)).await;
-            assert!(module.is_muted.load(Ordering::Relaxed));
+            assert!(crate::util::lock(&module.state).as_ref().unwrap().is_muted);
 
             module.shutdown();
             let _ = session_task.await;
+            let _ = server_task.await;
+        });
+    }
+
+    #[test]
+    fn test_refresh_and_apply_auto_unmutes_on_external_volume_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        crate::runtime::handle().block_on(async move {
+            let (client_sock, server_sock) =
+                tokio::net::UnixStream::pair().expect("UnixStream::pair must succeed in tests");
+            let saw_unmute = Arc::new(AtomicBool::new(false));
+            let server_task = crate::runtime::spawn(run_mock_pulse_server(
+                server_sock,
+                65,
+                true,
+                Some(Arc::clone(&saw_unmute)),
+            ));
+
+            let mut session = PulseSession::connect(client_sock).await.expect("connect");
+            let module = VolumeModule::new_with_worker(VolumeConfig::default(), false);
+            *crate::util::lock(&module.state) = Some(VolumeState {
+                volume: 50,
+                is_muted: true,
+                sink: SinkInfo {
+                    name: "alsa_output.speaker".to_string(),
+                    description: "Speaker".to_string(),
+                    sink_type: SinkType::Speaker,
+                },
+            });
+
+            assert!(
+                VolumeModule::refresh_and_apply(&mut session, &module.core, &module.config, &module.state, true).await
+            );
+            assert!(
+                saw_unmute.load(Ordering::SeqCst),
+                "External volume change while muted must trigger auto-unmute"
+            );
+            assert!(!crate::util::lock(&module.state).as_ref().unwrap().is_muted);
+
+            drop(session);
             let _ = server_task.await;
         });
     }
@@ -837,34 +967,19 @@ mod tests {
     #[test]
     fn test_adapt_icon_for_all_sink_types() {
         // Speaker keeps original icons
-        assert_eq!(
-            VolumeModule::adapt_icon_for_sink("\n50%", 50, false, SinkType::Speaker),
-            "\n50%"
-        );
-        assert_eq!(
-            VolumeModule::adapt_icon_for_sink("\nM", 50, true, SinkType::Speaker),
-            "\nM"
-        );
+        assert_eq!(VolumeModule::adapt_icon_for_sink("\n50%", SinkType::Speaker), "\n50%");
+        assert_eq!(VolumeModule::adapt_icon_for_sink("\nM", SinkType::Speaker), "\nM");
 
         // Headset / Bluetooth / Headphones adapt to 󰋋
+        assert_eq!(VolumeModule::adapt_icon_for_sink("\n50%", SinkType::Headset), "󰋋\n50%");
         assert_eq!(
-            VolumeModule::adapt_icon_for_sink("\n50%", 50, false, SinkType::Headset),
-            "󰋋\n50%"
-        );
-        assert_eq!(
-            VolumeModule::adapt_icon_for_sink("\n100%", 100, false, SinkType::Bluetooth),
+            VolumeModule::adapt_icon_for_sink("\n100%", SinkType::Bluetooth),
             "󰋋\n100%"
         );
-        assert_eq!(
-            VolumeModule::adapt_icon_for_sink("\nM", 50, true, SinkType::Headphones),
-            "󰋋\nM"
-        );
+        assert_eq!(VolumeModule::adapt_icon_for_sink("\nM", SinkType::Headphones), "󰋋\nM");
 
         // HDMI adapts to 󰍹
-        assert_eq!(
-            VolumeModule::adapt_icon_for_sink("\n50%", 50, false, SinkType::Hdmi),
-            "󰍹\n50%"
-        );
+        assert_eq!(VolumeModule::adapt_icon_for_sink("\n50%", SinkType::Hdmi), "󰍹\n50%");
     }
 
     #[test]
@@ -872,7 +987,7 @@ mod tests {
         let n = VolumeModule::classify_sink;
         // Plain speaker is the default.
         assert_eq!(
-            n("alsa_output", "Ryzen HD Audio Speaker", None, None, None, None),
+            n("alsa_output", "Example HD Audio Speaker", None, None, None, None),
             SinkType::Speaker
         );
         // Bluetooth via bus, bluez_ prefix, or icon.
@@ -893,7 +1008,7 @@ mod tests {
         );
         // Bluetooth headphones keep the Bluetooth type (not plain Headphones).
         assert_eq!(
-            n("bluez_sink.01", "WH-1000XM4", None, None, Some("bluetooth"), None),
+            n("bluez_sink.01", "BT Headphone", None, None, Some("bluetooth"), None),
             SinkType::Bluetooth
         );
         // Wired headphones via form factor, desc keywords, or port.
@@ -902,17 +1017,20 @@ mod tests {
             SinkType::Headphones
         );
         assert_eq!(
-            n("alsa_hp", "Pixel Buds Pro", None, None, None, None),
+            n("alsa_hp", "Studio Earphones", None, None, None, None),
             SinkType::Headphones
         );
-        assert_eq!(n("alsa_hp", "AirPods", None, None, None, None), SinkType::Headphones);
+        assert_eq!(
+            n("alsa_hp", "Wireless Buds", None, None, None, None),
+            SinkType::Headphones
+        );
         assert_eq!(
             n("alsa_hp", "Output", None, None, None, Some("headphone")),
             SinkType::Headphones
         );
         // Headset without headphone markers.
         assert_eq!(
-            n("usb_dongle", "Jabra Headset", None, None, None, None),
+            n("usb_dongle", "USB Headset", None, None, None, None),
             SinkType::Headset
         );
         // HDMI via name, desc, or DisplayPort alias.

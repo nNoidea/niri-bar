@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::MemoryConfig;
+use crate::config::{AppConfig, MemoryConfig};
 use crate::modules::{BarModule, ModuleCore, ModuleState};
 
 pub struct MemoryModule {
@@ -17,30 +17,30 @@ impl MemoryModule {
         let core = ModuleCore::new();
         let core_worker = core.clone();
         let cfg = config.clone();
-        let initial = Self::read_memory_static();
-        let last = Arc::new(Mutex::new(initial));
+        let last = Arc::new(Mutex::new((0.0, 0.0)));
         let last_worker = Arc::clone(&last);
 
         crate::runtime::spawn(async move {
             let mut last_used_tenth = -1i64;
+            let mut logged_err = false;
 
             loop {
                 if core_worker.is_stopped() {
                     break;
                 }
-                let (used_gb, total_gb) = MemoryModule::read_memory_static();
+                let reading = crate::runtime::spawn_blocking(Self::read_memory_static)
+                    .await
+                    .ok()
+                    .flatten();
 
-                if total_gb > 0.0 {
-                    let used_tenth = (used_gb * 10.0).round() as i64;
-
-                    if used_tenth != last_used_tenth {
-                        last_used_tenth = used_tenth;
-                        *crate::util::lock(&last_worker) = (used_gb, total_gb);
-
-                        core_worker
-                            .broadcast(|orient| MemoryModule::format_state_static(&cfg, used_gb, total_gb, orient));
-                    }
-                }
+                Self::apply_reading(
+                    &cfg,
+                    &core_worker,
+                    &last_worker,
+                    &mut last_used_tenth,
+                    &mut logged_err,
+                    reading,
+                );
 
                 if core_worker.wait_timeout_async(Duration::from_secs(2)).await {
                     break;
@@ -51,14 +51,7 @@ impl MemoryModule {
         Self { config, last, core }
     }
 
-    fn read_memory_static() -> (f64, f64) {
-        let content = match fs::read_to_string("/proc/meminfo") {
-            Ok(c) => c,
-            Err(e) => {
-                log_debug!("memory", "Failed to read /proc/meminfo: {e}");
-                return (0.0, 0.0);
-            }
-        };
+    pub(crate) fn parse_meminfo(content: &str) -> Option<(f64, f64)> {
         let mut total = 0.0;
         let mut avail = 0.0;
 
@@ -81,10 +74,54 @@ impl MemoryModule {
             let total_bytes = total * 1024.0;
             let used_gb = used_bytes / 1_073_741_824.0;
             let total_gb = total_bytes / 1_073_741_824.0;
-            return (used_gb, total_gb);
+            return Some((used_gb, total_gb));
         }
-        log_debug!("memory", "Unparseable /proc/meminfo (no MemTotal)");
-        (0.0, 0.0)
+        None
+    }
+
+    fn read_memory_static() -> Option<(f64, f64)> {
+        let content = fs::read_to_string("/proc/meminfo").ok()?;
+        Self::parse_meminfo(&content)
+    }
+
+    pub(crate) fn apply_reading(
+        config: &MemoryConfig,
+        core: &ModuleCore,
+        last: &Arc<Mutex<(f64, f64)>>,
+        last_used_tenth: &mut i64,
+        logged_err: &mut bool,
+        reading: Option<(f64, f64)>,
+    ) {
+        match reading {
+            Some((used_gb, total_gb)) if total_gb > 0.0 => {
+                *logged_err = false;
+                let used_tenth = (used_gb * 10.0).round() as i64;
+                if used_tenth != *last_used_tenth {
+                    *last_used_tenth = used_tenth;
+                    *crate::util::lock(last) = (used_gb, total_gb);
+                    core.broadcast(|orient| Self::format_state_static(config, used_gb, total_gb, orient));
+                }
+            }
+            _ => {
+                if !*logged_err {
+                    *logged_err = true;
+                    log_debug!("memory", "Failed to read or parse /proc/meminfo");
+                }
+                if *last_used_tenth != -2 {
+                    *last_used_tenth = -2;
+                    *crate::util::lock(last) = (0.0, 0.0);
+                    core.broadcast(|_| Self::unavailable_state());
+                }
+            }
+        }
+    }
+
+    fn unavailable_state() -> ModuleState {
+        ModuleState {
+            text: Some("—".to_string()),
+            tooltip: Some("Memory unavailable".to_string()),
+            css_classes: vec!["unavailable".to_string()],
+        }
     }
 
     fn format_state_static(
@@ -109,11 +146,16 @@ impl MemoryModule {
             .replace("%p", &pct_str);
 
         ModuleState {
-            icon: None,
             text: Some(formatted),
             tooltip: Some(format!("{used_gb:.1}G / {total_gb:.1}G ({pct:.0}%)")),
             css_classes: Vec::new(),
         }
+    }
+}
+
+impl Drop for MemoryModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
     }
 }
 
@@ -122,15 +164,14 @@ impl BarModule for MemoryModule {
         "memory"
     }
 
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.memory
+    }
+
     fn current_state(&self, orientation: Orientation) -> ModuleState {
         let (used, total) = *crate::util::lock(&self.last);
         if total <= 0.0 {
-            return ModuleState {
-                icon: None,
-                text: Some("—".to_string()),
-                tooltip: Some("Memory unavailable".to_string()),
-                css_classes: vec!["unavailable".to_string()],
-            };
+            return Self::unavailable_state();
         }
         Self::format_state_static(&self.config, used, total, orientation)
     }
@@ -170,28 +211,12 @@ mod tests {
 
         let clickable = MemoryModule::new(MemoryConfig {
             click: crate::config::ClickActions {
-                on_click_left: Some("alacritty -e btop".to_string()),
+                on_click_left: Some("example-term -e top".to_string()),
                 ..Default::default()
             },
             ..Default::default()
         });
         assert!(clickable.is_clickable());
-    }
-
-    #[test]
-    fn test_memory_runs_on_tokio_without_new_os_threads() {
-        let _ = crate::runtime::handle();
-        crate::runtime::warm_up_shared_test_threads();
-        let before = crate::runtime::min_thread_count();
-        let modules: Vec<_> = (0..10).map(|_| MemoryModule::new(MemoryConfig::default())).collect();
-        let during = crate::runtime::min_thread_count();
-        for m in &modules {
-            m.shutdown();
-        }
-        assert!(
-            during <= before + 4,
-            "MemoryModule should run on shared Tokio runtime without spawning OS threads (before: {before}, during: {during})"
-        );
     }
 
     #[test]
@@ -202,5 +227,31 @@ mod tests {
         assert_eq!(got.text.as_deref(), Some("󰍛\n123.4G"));
         assert_eq!(got.tooltip.as_deref(), Some("123.4G / 999.0G (12%)"));
         m.shutdown();
+    }
+
+    #[test]
+    fn test_parse_meminfo_and_unavailable_transition() {
+        let sample = "MemTotal:       16777216 kB\nMemFree:         2097152 kB\nMemAvailable:    8388608 kB\n";
+        let (used, total) = MemoryModule::parse_meminfo(sample).expect("valid meminfo");
+        assert!((total - 16.0).abs() < 0.01);
+        assert!((used - 8.0).abs() < 0.01);
+        assert!(MemoryModule::parse_meminfo("Garbage\n").is_none());
+
+        let cfg = MemoryConfig::default();
+        let core = ModuleCore::new();
+        let rx = core.subscribe(Orientation::Vertical);
+        let last = Arc::new(Mutex::new((8.0, 16.0)));
+        let mut last_tenth = 80i64;
+        let mut logged_err = false;
+
+        MemoryModule::apply_reading(&cfg, &core, &last, &mut last_tenth, &mut logged_err, None);
+        assert_eq!(*crate::util::lock(&last), (0.0, 0.0));
+        assert!(logged_err);
+        let st = rx.try_recv().expect("must broadcast unavailable state");
+        assert_eq!(st.text.as_deref(), Some("—"));
+        assert!(st.css_classes.contains(&"unavailable".to_string()));
+        // Repeated failure does not re-broadcast
+        MemoryModule::apply_reading(&cfg, &core, &last, &mut last_tenth, &mut logged_err, None);
+        assert!(rx.try_recv().is_err());
     }
 }

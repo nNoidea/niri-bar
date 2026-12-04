@@ -11,7 +11,7 @@ use exe::app_id_exe_cache;
 use gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
 use gtk::Image;
-use pixbuf::load_file_pixbuf_fast;
+use pixbuf::load_normalized_file_pixbuf_cached;
 use std::path::{Path, PathBuf};
 
 /// Sanitize a D-Bus/tray icon name: reject absolute paths from untrusted
@@ -27,13 +27,11 @@ pub fn sanitize_icon_name(name: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Look up `key` (or its `_`-delimited prefix, e.g. `Antigravity_status_icon_1` -> `antigravity`)
-/// in `APP_ID_EXE_CACHE`.
+/// Look up `key` (or its `_`-delimited prefix) in `APP_ID_EXE_CACHE`.
 fn lookup_cached_exe_pixbuf(safe_key: &str, size: i32) -> Option<Pixbuf> {
     let lower = safe_key.to_lowercase();
     let prefix = lower.split('_').next().unwrap_or("");
-    let candidates = [safe_key, lower.as_str(), prefix];
-    for cand in candidates {
+    for cand in [lower.as_str(), prefix] {
         if cand.is_empty() {
             continue;
         }
@@ -100,10 +98,28 @@ fn resolve_via_desktop_and_xdg<T>(
     None
 }
 
+fn valid_direct_path(raw: &str) -> Option<&Path> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    (p.is_absolute() && p.is_file()).then_some(p)
+}
+
+fn valid_theme_dir(raw: &str) -> Option<&Path> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    (p.is_absolute() && p.is_dir()).then_some(p)
+}
+
 /// Single Source of Truth (SSOT) for resolving any icon request (Taskbar Window, Tray item, or Named asset)
 /// to a normalized square `Pixbuf` without spawning `GtkIconTheme` or `libglycin`.
 pub fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf> {
-    let size = if target_size <= 0 { 32 } else { target_size }.min(512);
+    let size = pixbuf::clamp_icon_size(target_size, 32);
 
     // 1. Direct ARGB32 pixmap stream from D-Bus StatusNotifierItem
     if let IconRequest::Tray {
@@ -115,27 +131,18 @@ pub fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf
         }
     }
 
-    // 2. Direct absolute file path check
+    // 2. Direct absolute file path check (uniformly rejects `..` and `\0`)
     let direct_path = match req {
-        IconRequest::Window { app_id, .. } => Some(Path::new(*app_id)),
-        IconRequest::Named(name) => Some(Path::new(*name)),
-        IconRequest::Tray { name: Some(n), .. } => {
-            let p = Path::new(*n);
-            if p.is_absolute() && !n.contains("..") && !n.contains('\0') {
-                Some(p)
-            } else {
-                None
-            }
-        }
+        IconRequest::Window { app_id, .. } => valid_direct_path(app_id),
+        IconRequest::Named(name) => valid_direct_path(name),
+        IconRequest::Tray { name: Some(n), .. } => valid_direct_path(n),
         _ => None,
     };
-    let load_norm = |p: &Path| load_file_pixbuf_fast(p, size).map(|pb| normalize_pixbuf_to_size(pb, size));
+    let load_norm = |p: &Path| load_normalized_file_pixbuf_cached(p, size);
 
     if let Some(p) = direct_path {
-        if p.is_absolute() && p.is_file() {
-            if let Some(pb) = load_norm(p) {
-                return Some(pb);
-            }
+        if let Some(pb) = load_norm(p) {
+            return Some(pb);
         }
     }
 
@@ -151,15 +158,14 @@ pub fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf
                 .filter(|s| !s.is_empty())
                 .and_then(sanitize_icon_name);
             let fallback = sanitize_icon_name(id.trim());
-            let tp = theme_path.map(str::trim).filter(|p| !p.is_empty());
+            let tp = theme_path.and_then(valid_theme_dir);
             (primary, fallback, None, tp)
         }
     };
 
     let resolve_key = |safe_key: &str| -> Option<Pixbuf> {
         // 3a. Custom theme directory search (for tray items)
-        if let Some(tp) = theme_path {
-            let dir = Path::new(tp);
+        if let Some(dir) = theme_path {
             for ext in &["", ".png", ".svg", ".ico", ".xpm", ".tga"] {
                 let candidate = dir.join(format!("{safe_key}{ext}"));
                 if candidate.is_file() {
@@ -219,7 +225,7 @@ pub fn apply_pixbuf_to_image(img: &Image, pixbuf: &Pixbuf, logical_size: i32) {
 pub fn update_image(img: &Image, req: &IconRequest, logical_size: i32, scale_factor: i32) {
     let size = if logical_size <= 0 { 32 } else { logical_size };
     let scale = scale_factor.max(1);
-    let target_size = size * scale;
+    let target_size = size.saturating_mul(scale).min(512);
 
     let pb = resolve_icon_pixbuf(req, target_size).or_else(|| pixbuf::fallback_executable_pixbuf(target_size));
 
@@ -250,7 +256,7 @@ pub fn update_app_image_with_pid(img: &Image, app_id: &str, pid: Option<u32>, lo
 
 /// Load a normalized square pixbuf directly at a target size from desktop entries, theme, or path.
 pub fn load_pixbuf_at_size(icon_key: &str, target_size: i32) -> Option<Pixbuf> {
-    let size = if target_size <= 0 { 32 } else { target_size }.min(512);
+    let size = pixbuf::clamp_icon_size(target_size, 32);
     resolve_icon_pixbuf(&IconRequest::Named(icon_key), size).or_else(|| pixbuf::fallback_executable_pixbuf(size))
 }
 
@@ -286,7 +292,7 @@ pub fn resolve_tray_pixbuf_scaled(
     id: &str,
     target_size: i32,
 ) -> Option<Pixbuf> {
-    let size = if target_size <= 0 { 22 } else { target_size }.min(512);
+    let size = pixbuf::clamp_icon_size(target_size, 22);
     resolve_icon_pixbuf(
         &IconRequest::Tray {
             name: icon_name,
@@ -301,34 +307,9 @@ pub fn resolve_tray_pixbuf_scaled(
 #[cfg(test)]
 pub(crate) mod tests_common {
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    pub(crate) struct TestTempDir(PathBuf);
-
-    impl TestTempDir {
-        pub(crate) fn new(prefix: &str) -> Self {
-            static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pid = std::process::id();
-            let dir = std::env::temp_dir().join(format!("niri_bar_test_{prefix}_{pid}_{id}"));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TestTempDir {
-        type Target = Path;
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    pub(crate) use crate::util::TestTempDir;
 
     pub(crate) fn write_test_png(path: &Path, w: i32, h: i32) {
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
@@ -363,7 +344,10 @@ mod tests {
 
     #[test]
     fn test_sanitize_icon_name() {
-        assert_eq!(sanitize_icon_name("firefox"), Some("firefox".to_string()));
+        assert_eq!(
+            sanitize_icon_name("example-browser"),
+            Some("example-browser".to_string())
+        );
         assert_eq!(sanitize_icon_name(""), None);
         assert_eq!(sanitize_icon_name("/etc/passwd"), None);
         assert_eq!(sanitize_icon_name("../x"), None);
@@ -391,7 +375,10 @@ mod tests {
     #[test]
     fn test_create_app_image_theme_icon() {
         crate::util::run_gtk_test(|| {
-            let img = create_app_image("application-x-executable", 32, 2);
+            let dir = TestTempDir::new("app_img");
+            let png = dir.join("app.png");
+            write_test_png(&png, 64, 64);
+            let img = create_app_image(png.to_str().unwrap(), 32, 2);
             assert_eq!(img.storage_type(), gtk::ImageType::Paintable);
             assert_eq!(img.pixel_size(), 32);
         });
@@ -532,5 +519,26 @@ mod tests {
             calls_diff.borrow().as_slice(),
             &["custom-desktop-icon".to_string(), "org.example.App".to_string()]
         );
+    }
+
+    #[test]
+    fn test_resolve_icon_pixbuf_rejects_traversal_in_direct_paths() {
+        let dir = TestTempDir::new("direct_traversal");
+        let png = dir.join("icon.png");
+        write_test_png(&png, 16, 16);
+        let traversal = format!(
+            "{}/../{}/icon.png",
+            dir.display(),
+            dir.file_name().unwrap().to_string_lossy()
+        );
+        assert!(resolve_icon_pixbuf(
+            &IconRequest::Window {
+                app_id: &traversal,
+                pid: None
+            },
+            24
+        )
+        .is_none());
+        assert!(resolve_icon_pixbuf(&IconRequest::Named(&traversal), 24).is_none());
     }
 }

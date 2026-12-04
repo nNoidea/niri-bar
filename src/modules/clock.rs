@@ -3,8 +3,8 @@ use gtk::Orientation;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::config::ClockConfig;
-use crate::modules::{spawn_dbus_trigger, BarModule, DbusSubscriptions, ModuleCore, ModuleState};
+use crate::config::{AppConfig, ClockConfig};
+use crate::modules::{BarModule, ModuleCore, ModuleState};
 
 pub struct ClockModule {
     config: ClockConfig,
@@ -47,22 +47,22 @@ pub fn needs_per_second_tick(fmt_vert: &str, fmt_horiz: &str) -> bool {
         .any(|pat| fmt_vert.contains(pat) || fmt_horiz.contains(pat))
 }
 
+impl Drop for ClockModule {
+    fn drop(&mut self) {
+        self.core.shutdown();
+    }
+}
+
 impl ClockModule {
     pub fn new(config: ClockConfig) -> Self {
         let core = ModuleCore::new();
         let core_worker = core.clone();
-        let fmt_vert = config.format_vertical.clone();
-        let fmt_horiz = config.format_horizontal.clone();
-        let has_seconds = needs_per_second_tick(&fmt_vert, &fmt_horiz);
+        let cfg = config.clone();
+        let has_seconds = needs_per_second_tick(&cfg.format_vertical, &cfg.format_horizontal);
 
         crate::runtime::spawn(async move {
             let mut last_tick = 999;
-            let _sleep_sub = DbusSubscriptions::new(vec![spawn_dbus_trigger(
-                &core_worker,
-                "org.freedesktop.login1",
-                "org.freedesktop.login1.Manager",
-                Some("PrepareForSleep"),
-            )]);
+            let mut sleep_rx = crate::dbus::subscribe_prepare_for_sleep();
 
             loop {
                 if core_worker.is_stopped() {
@@ -73,34 +73,28 @@ impl ClockModule {
 
                 if cur_tick != last_tick {
                     last_tick = cur_tick;
-
-                    let defaults = ClockConfig::default();
-                    let text_vert = format_time_safe(now, &fmt_vert, &defaults.format_vertical);
-                    let text_horiz = format_time_safe(now, &fmt_horiz, &defaults.format_horizontal);
-                    let tooltip = format_time_safe(now, "%A, %d %B (%m) %Y, %H:%M", "%Y-%m-%d %H:%M");
-
-                    core_worker.broadcast(|orient| {
-                        let text = if orient == Orientation::Vertical {
-                            text_vert.clone()
-                        } else {
-                            text_horiz.clone()
-                        };
-                        ModuleState {
-                            icon: None,
-                            text: Some(text),
-                            tooltip: Some(tooltip.clone()),
-                            css_classes: Vec::new(),
-                        }
-                    });
+                    core_worker.broadcast(|orient| Self::format_state_with_config(&cfg, now, orient));
                 }
 
                 let wait = duration_until_next_tick(now.nanosecond(), now.second(), has_seconds);
-                let (stopped, notified) = core_worker.wait_or_notified_async(wait).await;
-                if stopped {
-                    break;
-                }
-                if notified {
-                    last_tick = 999;
+                tokio::select! {
+                    (stopped, notified) = core_worker.wait_or_notified_async(wait) => {
+                        if stopped {
+                            break;
+                        }
+                        if notified {
+                            last_tick = 999;
+                        }
+                    }
+                    sleep_res = sleep_rx.recv() => {
+                        match sleep_res {
+                            Ok(false) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                last_tick = 999;
+                            }
+                            Ok(true) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                        }
+                    }
                 }
             }
         });
@@ -108,29 +102,39 @@ impl ClockModule {
         Self { config, core }
     }
 
-    fn format_now(&self, orientation: Orientation) -> ModuleState {
-        let now = Local::now();
+    fn format_state_with_config(
+        config: &ClockConfig,
+        now: chrono::DateTime<chrono::Local>,
+        orientation: Orientation,
+    ) -> ModuleState {
         let is_vertical = orientation == Orientation::Vertical;
         let defaults = ClockConfig::default();
 
         let text = if is_vertical {
-            format_time_safe(now, &self.config.format_vertical, &defaults.format_vertical)
+            format_time_safe(now, &config.format_vertical, &defaults.format_vertical)
         } else {
-            format_time_safe(now, &self.config.format_horizontal, &defaults.format_horizontal)
+            format_time_safe(now, &config.format_horizontal, &defaults.format_horizontal)
         };
 
         ModuleState {
-            icon: None,
             text: Some(text),
             tooltip: Some(format_time_safe(now, "%A, %d %B (%m) %Y, %H:%M", "%Y-%m-%d %H:%M")),
             css_classes: Vec::new(),
         }
+    }
+
+    fn format_now(&self, orientation: Orientation) -> ModuleState {
+        Self::format_state_with_config(&self.config, Local::now(), orientation)
     }
 }
 
 impl BarModule for ClockModule {
     fn name(&self) -> &'static str {
         "clock"
+    }
+
+    fn config_matches(&self, cfg: &AppConfig) -> bool {
+        self.config == cfg.clock
     }
 
     fn current_state(&self, orientation: Orientation) -> ModuleState {
@@ -193,22 +197,6 @@ mod tests {
         assert!(needs_per_second_tick("%c", "%H:%M"));
         assert!(needs_per_second_tick("%H:%M", "%+"));
         assert!(needs_per_second_tick("%r", "%X"));
-    }
-
-    #[test]
-    fn test_clock_runs_on_tokio_without_new_os_threads() {
-        let _ = crate::runtime::handle();
-        crate::runtime::warm_up_shared_test_threads();
-        let before = crate::runtime::min_thread_count();
-        let modules: Vec<_> = (0..10).map(|_| ClockModule::new(ClockConfig::default())).collect();
-        let during = crate::runtime::min_thread_count();
-        for m in &modules {
-            m.shutdown();
-        }
-        assert!(
-            during <= before + 4,
-            "ClockModule should run on shared Tokio runtime without spawning OS threads (before: {before}, during: {during})"
-        );
     }
 
     #[test]

@@ -18,8 +18,6 @@ pub struct LogicalOutput {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct OutputInfo {
     #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
     pub make: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -352,15 +350,14 @@ mod tests {
 
     #[test]
     fn test_deserialize_outputs_changed() {
-        let json = r#"{"OutputsChanged":{"outputs":{"DP-1":{"name":"DP-1","make":"Dell","model":"U2720Q","physical_size":[600,340],"logical":{"x":0,"y":0,"width":3840,"height":2160,"scale":1.5}}}}}"#;
+        let json = r#"{"OutputsChanged":{"outputs":{"DP-1":{"name":"DP-1","make":"ExampleVendor","model":"Model-27","physical_size":[600,340],"logical":{"x":0,"y":0,"width":3840,"height":2160,"scale":1.5}}}}}"#;
         let event: Event = serde_json::from_str(json).unwrap();
         match event {
             Event::OutputsChanged { outputs } => {
                 let map = outputs.unwrap();
                 assert_eq!(map.len(), 1);
                 let out = map.get("DP-1").unwrap();
-                assert_eq!(out.name.as_deref(), Some("DP-1"));
-                assert_eq!(out.make.as_deref(), Some("Dell"));
+                assert_eq!(out.make.as_deref(), Some("ExampleVendor"));
                 let logical = out.logical.as_ref().unwrap();
                 assert_eq!(logical.width, 3840);
                 assert_eq!(logical.scale, Some(1.5));
