@@ -6,6 +6,11 @@ Sections use two categories (omitting whichever has no entries, and omitting int
 - **New**: new features and noticeable user-facing improvements (such as lower memory usage or faster performance).
 - **Maintenance**: bug fixes, dependency updates, and internal hardening.
 
+## 0.6.1
+
+### Maintenance
+- Fixed a crash when clicking modules with configured `on_click_*` shell commands by spawning them on the shared Tokio runtime instead of the GTK main thread.
+
 ## 0.6.0
 
 ### New

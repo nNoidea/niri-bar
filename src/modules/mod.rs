@@ -462,23 +462,29 @@ pub(crate) async fn run_shell_command_async(cmd: &str) {
 /// `sh -c` is kept intentionally: `on_click_*` values commonly use shell
 /// features (`&&`, `||`, pipes, `~`, env vars). Callers must only pass
 /// strings from the user's own config file, never unsanitized D-Bus / IPC
-/// data. Dropping `tokio::process::Child` registers it with Tokio's orphan
-/// reaper without holding an async task alive for the child's entire lifetime.
+/// data. Spawning runs on the shared Tokio runtime (`crate::runtime::spawn`)
+/// so Tokio's reactor is active (required by `tokio::process::Command::spawn`
+/// on pidfd kernels) and fork/exec stays off the GTK main thread; dropping
+/// `tokio::process::Child` registers it with Tokio's orphan reaper without
+/// holding an async task alive for the child's entire lifetime.
 pub fn spawn_command(cmd: &str) {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return;
     }
-    let mut command = tokio::process::Command::new("sh");
-    command
-        .args(["-c", trimmed])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::util::sanitize_child_command(&mut command);
-    if let Err(e) = command.spawn() {
-        log_warn!("modules", "failed to spawn command '{trimmed}': {e}");
-    }
+    let cmd_owned = trimmed.to_string();
+    crate::runtime::spawn(async move {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", &cmd_owned])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::util::sanitize_child_command(&mut command);
+        if let Err(e) = command.spawn() {
+            log_warn!("modules", "failed to spawn command '{cmd_owned}': {e}");
+        }
+    });
 }
 
 pub(crate) fn run_click_command(
@@ -810,5 +816,62 @@ mod tests {
         });
         assert_eq!(*crate::util::lock(&last_w), 1);
         core.shutdown();
+    }
+
+    #[test]
+    fn test_spawn_command_from_non_tokio_thread_runs_without_panic() {
+        spawn_command("");
+        spawn_command("   ");
+
+        let dir = crate::util::TestTempDir::new("spawn_cmd");
+        let marker = dir.join("ok");
+        spawn_command(&format!("printf ok > '{}'", marker.display()));
+
+        let mut observed = None;
+        for _ in 0..200 {
+            if let Ok(content) = std::fs::read_to_string(&marker) {
+                if content == "ok" {
+                    observed = Some(content);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            observed.as_deref(),
+            Some("ok"),
+            "spawn_command must execute shell command"
+        );
+    }
+
+    #[test]
+    fn test_clock_click_command_from_gtk_thread_runs_without_panic() {
+        let dir = crate::util::TestTempDir::new("clock_click");
+        let marker = dir.join("clicked");
+        let mut config = crate::config::ClockConfig::default();
+        config.click.on_click_left = Some(format!("printf clicked > '{}'", marker.display()));
+
+        let clock = Arc::new(ClockModule::new(config));
+        let clock_gtk = Arc::clone(&clock);
+        crate::util::run_gtk_test(move || {
+            clock_gtk.handle_click(MouseButton::Left);
+        });
+
+        let mut observed = None;
+        for _ in 0..200 {
+            if let Ok(content) = std::fs::read_to_string(&marker) {
+                if content == "clicked" {
+                    observed = Some(content);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        clock.shutdown();
+        assert_eq!(
+            observed.as_deref(),
+            Some("clicked"),
+            "Clock click command on GTK thread must execute without panicking"
+        );
     }
 }
