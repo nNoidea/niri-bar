@@ -32,6 +32,7 @@ pub struct TaskbarWidget {
     bar_size: i32,
     viewport: Rc<RefCell<TaskbarViewport>>,
     current_output: Rc<RefCell<Option<String>>>,
+    only_current_workspace: Rc<Cell<bool>>,
     effective_scale: Rc<Cell<i32>>,
     #[cfg(test)]
     update_tx: async_channel::Sender<()>,
@@ -76,6 +77,7 @@ struct DragButtonCtx<'a> {
     drag: &'a Arc<DragController>,
     niri_tx: &'a async_channel::Sender<()>,
     current_output: &'a Rc<RefCell<Option<String>>>,
+    only_current_workspace: &'a Rc<Cell<bool>>,
     viewport: &'a Rc<RefCell<TaskbarViewport>>,
     bar_position: crate::config::BarPosition,
     bar_size: i32,
@@ -194,11 +196,13 @@ fn attach_drag_and_click_gesture(
     // Capture-phase GestureDrag grabs the pointer sequence in `connect_drag_begin`
     // so `connect_drag_update` keeps receiving motion after leaving the button.
     let current_output_ref = Rc::clone(ctx.current_output);
+    let only_current_ws_ref = Rc::clone(ctx.only_current_workspace);
     let drag_begin_ctrl = Arc::clone(ctx.drag);
     let drag_update_ctrl = Arc::clone(ctx.drag);
     let drag_end_ctrl = Arc::clone(ctx.drag);
     let state_press = Arc::clone(ctx.state);
     let state_motion = Arc::clone(ctx.state);
+    let state_end = Arc::clone(ctx.state);
     let shared_icon_key_motion = Rc::clone(shared_icon_key);
     let vp_press = Rc::clone(ctx.viewport);
     let vp_motion = Rc::clone(ctx.viewport);
@@ -244,6 +248,7 @@ fn attach_drag_and_click_gesture(
             window_id,
             out_name,
             global_idx,
+            only_current_ws_ref.get(),
             (root_x, root_y),
             (start_global_x, start_global_y),
         );
@@ -310,6 +315,7 @@ fn attach_drag_and_click_gesture(
         let b_release = btn_end_weak.upgrade();
         handle_source_gesture_end(
             &drag_end_ctrl,
+            &state_end,
             window_id,
             seq_cancelled_end.get(),
             b_release.as_ref(),
@@ -399,6 +405,7 @@ impl TaskbarWidget {
         let active_widgets = Rc::new(RefCell::new(HashMap::new()));
         let viewport = Rc::new(RefCell::new(TaskbarViewport::new()));
         let current_output = Rc::new(RefCell::new(None));
+        let only_current_workspace = Rc::new(Cell::new(true));
 
         let vp_scroll = Rc::clone(&viewport);
         let tx_clone = update_tx.clone();
@@ -451,6 +458,7 @@ impl TaskbarWidget {
             bar_size,
             viewport,
             current_output,
+            only_current_workspace,
             effective_scale,
             #[cfg(test)]
             update_tx,
@@ -473,6 +481,7 @@ impl TaskbarWidget {
         if *self.current_output.borrow() != *current_output {
             (*self.current_output.borrow_mut()).clone_from(current_output);
         }
+        self.only_current_workspace.set(config.only_current_workspace);
         if !config.enabled {
             self.container.set_visible(false);
             return;
@@ -646,6 +655,7 @@ impl TaskbarWidget {
                         drag: &ctx.niri_service.drag,
                         niri_tx: &ctx.niri_service.update_tx,
                         current_output: &self.current_output,
+                        only_current_workspace: &self.only_current_workspace,
                         viewport: &self.viewport,
                         bar_position: self.bar_position,
                         bar_size: self.bar_size,
@@ -922,6 +932,7 @@ mod tests {
                 target_output: None,
                 target_slot: 0,
                 target_slot_valid: false,
+                only_current_workspace: true,
             }));
 
             // Reconcile while dragging locally must NOT snap btn_10 back to index 0
@@ -1006,6 +1017,7 @@ mod tests {
                 target_output: Some("DP-1".into()),
                 target_slot: 0,
                 target_slot_valid: false,
+                only_current_workspace: true,
             }));
 
             // Target bar reconciles: must insert ghost preview button

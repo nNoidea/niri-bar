@@ -247,7 +247,7 @@ mod tests {
         let state = Mutex::new(AppState::default());
         let drag = DragController::new();
 
-        drag.begin_press(42, Some("eDP-1".into()), 0, (0.0, 0.0), (0.0, 0.0));
+        drag.begin_press(42, Some("eDP-1".into()), 0, true, (0.0, 0.0), (0.0, 0.0));
         let changed_other = apply_state_event_with_drag(&state, &drag, Event::WindowClosed { id: 99 });
         assert!(changed_other);
         assert_eq!(drag.active_window_id(), Some(42));

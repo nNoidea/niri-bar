@@ -41,3 +41,5 @@ pkgconfig/
 # Python
 __pycache__/
 *.pyc
+
+TODO.md

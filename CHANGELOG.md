@@ -6,6 +6,11 @@ Sections use two categories (omitting whichever has no entries, and omitting int
 - **New**: new features and noticeable user-facing improvements (such as lower memory usage or faster performance).
 - **Maintenance**: bug fixes, dependency updates, and internal hardening.
 
+## 0.6.2
+
+### Maintenance
+- Fixed taskbar drag-and-drop across workspaces and stacked columns by resolving per-workspace column indices and moving windows to the target workspace on both same-monitor and cross-monitor drops.
+
 ## 0.6.1
 
 ### Maintenance
