@@ -30,6 +30,7 @@ pub fn cancel_and_cleanup_drag(drag: &DragController, source_button: Option<&But
 /// Handle `GestureDrag::drag_end` on a taskbar source button.
 pub fn handle_source_gesture_end(
     drag: &DragController,
+    state: &Mutex<AppState>,
     window_id: u64,
     sequence_cancelled: bool,
     source_button: Option<&Button>,
@@ -39,14 +40,20 @@ pub fn handle_source_gesture_end(
         return false;
     }
     reset_all_cursors_and_overlay(source_button);
-    drag.finish_drag(window_id, !sequence_cancelled);
+    drag.finish_drag(window_id, state, !sequence_cancelled);
     crate::util::nudge(update_tx);
     true
 }
 
-fn complete_overlay_drag(drag: &DragController, wid: u64, source_btn: &Button, tx: &async_channel::Sender<()>) {
+fn complete_overlay_drag(
+    drag: &DragController,
+    state: &Mutex<AppState>,
+    wid: u64,
+    source_btn: &Button,
+    tx: &async_channel::Sender<()>,
+) {
     // Overlay exists only mid-drag: never click-to-focus.
-    if drag.finish_drag(wid, false) {
+    if drag.finish_drag(wid, state, false) {
         reset_all_cursors_and_overlay(Some(source_btn));
         crate::util::nudge(tx);
     }
@@ -125,6 +132,7 @@ pub fn spawn_monitor_overlays(
         overlay.add_controller(motion);
 
         let drag_legacy = Arc::clone(drag);
+        let state_legacy = Arc::clone(state);
         let b_legacy = source_button.clone();
         let tx_legacy = update_tx.clone();
         let legacy = gtk::EventControllerLegacy::new();
@@ -134,7 +142,7 @@ pub fn spawn_monitor_overlays(
                 event.event_type(),
                 gdk::EventType::ButtonRelease | gdk::EventType::ButtonPress
             ) {
-                complete_overlay_drag(&drag_legacy, window_id, &b_legacy, &tx_legacy);
+                complete_overlay_drag(&drag_legacy, &state_legacy, window_id, &b_legacy, &tx_legacy);
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -142,9 +150,11 @@ pub fn spawn_monitor_overlays(
         overlay.add_controller(legacy);
 
         let drag_rel = Arc::clone(drag);
+        let state_rel = Arc::clone(state);
         let b_rel = source_button.clone();
         let tx_rel = update_tx.clone();
         let drag_unpaired = Arc::clone(drag);
+        let state_unpaired = Arc::clone(state);
         let b_unpaired = source_button.clone();
         let tx_unpaired = update_tx.clone();
 
@@ -152,9 +162,11 @@ pub fn spawn_monitor_overlays(
             .button(0)
             .propagation_phase(gtk::PropagationPhase::Capture)
             .build();
-        click.connect_released(move |_, _, _, _| complete_overlay_drag(&drag_rel, window_id, &b_rel, &tx_rel));
+        click.connect_released(move |_, _, _, _| {
+            complete_overlay_drag(&drag_rel, &state_rel, window_id, &b_rel, &tx_rel)
+        });
         click.connect_unpaired_release(move |_, _, _, _, _| {
-            complete_overlay_drag(&drag_unpaired, window_id, &b_unpaired, &tx_unpaired)
+            complete_overlay_drag(&drag_unpaired, &state_unpaired, window_id, &b_unpaired, &tx_unpaired)
         });
         overlay.add_controller(click);
 
@@ -360,13 +372,14 @@ mod tests {
             btn.add_css_class("is-dragging");
             let (tx, _rx) = async_channel::unbounded();
             let drag = DragController::new();
+            let state = Mutex::new(AppState::default());
 
             drag.set_for_test(Some(GlobalDragState {
                 window_id: 77,
                 is_dragging: true,
                 ..test_drag_fixture()
             }));
-            let ended = handle_source_gesture_end(&drag, 77, true, Some(&btn), &tx);
+            let ended = handle_source_gesture_end(&drag, &state, 77, true, Some(&btn), &tx);
             assert!(!ended);
             assert_eq!(drag.active_window_id(), Some(77));
             assert!(btn.has_css_class("is-dragging"));
@@ -376,7 +389,7 @@ mod tests {
                 is_dragging: false,
                 ..test_drag_fixture()
             }));
-            let ended_pre_drag = handle_source_gesture_end(&drag, 77, true, Some(&btn), &tx);
+            let ended_pre_drag = handle_source_gesture_end(&drag, &state, 77, true, Some(&btn), &tx);
             assert!(ended_pre_drag);
             assert_eq!(drag.active_window_id(), None);
             assert!(!btn.has_css_class("is-dragging"));
@@ -386,7 +399,7 @@ mod tests {
                 is_dragging: false,
                 ..test_drag_fixture()
             }));
-            let ended_click = handle_source_gesture_end(&drag, 77, false, Some(&btn), &tx);
+            let ended_click = handle_source_gesture_end(&drag, &state, 77, false, Some(&btn), &tx);
             assert!(ended_click);
             assert_eq!(drag.active_window_id(), None);
 
@@ -398,7 +411,7 @@ mod tests {
                 source_index: 0,
                 ..test_drag_fixture()
             }));
-            let ended_local = handle_source_gesture_end(&drag, 77, false, Some(&btn), &tx);
+            let ended_local = handle_source_gesture_end(&drag, &state, 77, false, Some(&btn), &tx);
             assert!(ended_local);
             assert_eq!(drag.active_window_id(), None);
             assert!(!btn.has_css_class("is-dragging"));

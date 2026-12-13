@@ -121,15 +121,46 @@ pub async fn move_window_to_column(id: u64, index: usize) -> Result<(), String> 
     .await
 }
 
-pub async fn move_window_to_monitor(id: u64, output: &str, target_slot: Option<usize>) -> Result<(), String> {
-    // One connection for focus+move(+index).
+fn build_move_to_workspace_actions(id: u64, workspace_id: u64, index: usize) -> Vec<serde_json::Value> {
+    vec![
+        json!({ "FocusWindow": { "id": id } }),
+        json!({ "MoveColumnToWorkspace": { "reference": { "Id": workspace_id }, "focus": true } }),
+        json!({ "MoveColumnToIndex": { "index": index } }),
+    ]
+}
+
+pub async fn move_window_to_workspace(id: u64, workspace_id: u64, index: usize) -> Result<(), String> {
+    let actions = build_move_to_workspace_actions(id, workspace_id, index);
+    execute_actions(&actions).await
+}
+
+fn build_move_to_monitor_actions(
+    id: u64,
+    output: &str,
+    workspace_id: Option<u64>,
+    target_slot: Option<usize>,
+) -> Vec<serde_json::Value> {
+    // One connection for focus+move(+workspace)(+index).
     let mut actions = vec![
         json!({ "FocusWindow": { "id": id } }),
         json!({ "MoveColumnToMonitor": { "output": output } }),
     ];
+    if let Some(ws_id) = workspace_id {
+        actions.push(json!({ "MoveColumnToWorkspace": { "reference": { "Id": ws_id }, "focus": true } }));
+    }
     if let Some(slot) = target_slot {
         actions.push(json!({ "MoveColumnToIndex": { "index": slot } }));
     }
+    actions
+}
+
+pub async fn move_window_to_monitor(
+    id: u64,
+    output: &str,
+    workspace_id: Option<u64>,
+    target_slot: Option<usize>,
+) -> Result<(), String> {
+    let actions = build_move_to_monitor_actions(id, output, workspace_id, target_slot);
     execute_actions(&actions).await
 }
 
@@ -410,5 +441,48 @@ mod tests {
                 "EOF from Niri socket must return Err mentioning EOF"
             );
         });
+    }
+
+    #[test]
+    fn test_move_window_to_workspace_and_monitor_payloads() {
+        let ws_actions = build_move_to_workspace_actions(42, 10, 2);
+        assert_eq!(
+            ws_actions,
+            vec![
+                json!({ "FocusWindow": { "id": 42 } }),
+                json!({ "MoveColumnToWorkspace": { "reference": { "Id": 10 }, "focus": true } }),
+                json!({ "MoveColumnToIndex": { "index": 2 } }),
+            ]
+        );
+
+        let mon_with_ws = build_move_to_monitor_actions(42, "DP-1", Some(30), Some(1));
+        assert_eq!(
+            mon_with_ws,
+            vec![
+                json!({ "FocusWindow": { "id": 42 } }),
+                json!({ "MoveColumnToMonitor": { "output": "DP-1" } }),
+                json!({ "MoveColumnToWorkspace": { "reference": { "Id": 30 }, "focus": true } }),
+                json!({ "MoveColumnToIndex": { "index": 1 } }),
+            ]
+        );
+
+        let mon_active_ws = build_move_to_monitor_actions(42, "DP-1", None, Some(2));
+        assert_eq!(
+            mon_active_ws,
+            vec![
+                json!({ "FocusWindow": { "id": 42 } }),
+                json!({ "MoveColumnToMonitor": { "output": "DP-1" } }),
+                json!({ "MoveColumnToIndex": { "index": 2 } }),
+            ]
+        );
+
+        let mon_append = build_move_to_monitor_actions(42, "DP-1", None, None);
+        assert_eq!(
+            mon_append,
+            vec![
+                json!({ "FocusWindow": { "id": 42 } }),
+                json!({ "MoveColumnToMonitor": { "output": "DP-1" } }),
+            ]
+        );
     }
 }
