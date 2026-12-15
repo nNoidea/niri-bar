@@ -50,6 +50,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Run repository guards
+        run: python3 -B ./scripts/checks/run.py
+
       - name: Install system dependencies
         run: |
           sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
