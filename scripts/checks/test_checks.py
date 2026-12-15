@@ -15,6 +15,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import check_architecture
 import check_docs
 import check_privacy
+import check_protected_branch
 import check_release_changelog
 import check_repo_integrity
 from common import RepoContext
@@ -232,6 +233,57 @@ class ReleaseChangelogCheckTest(unittest.TestCase):
                 [],
                 check_release_changelog.check_ref_update(root, "refs/heads/main", bump_with_changelog, base),
             )
+
+
+class ProtectedBranchCheckTest(unittest.TestCase):
+    def test_blocks_commit_on_main_and_allows_dev_and_detached_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+            (root / "README.md").write_text("hi\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "initial")
+
+            # On main -> blocked
+            errors = check_protected_branch.check_commit(root)
+            self.assertEqual(1, len(errors))
+            self.assertIn("main", errors[0])
+
+            # On dev -> allowed
+            git("checkout", "-q", "-b", "dev")
+            self.assertEqual([], check_protected_branch.check_commit(root))
+
+            # Detached HEAD -> allowed
+            head_sha = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", head_sha)
+            self.assertEqual([], check_protected_branch.check_commit(root))
+
+    def test_blocks_push_to_main_and_allows_dev_and_tags(self) -> None:
+        oid_a = "a" * 40
+        oid_b = "b" * 40
+
+        self.assertEqual(
+            [],
+            check_protected_branch.check_push_refs([f"refs/heads/dev {oid_a} refs/heads/dev {oid_b}"]),
+        )
+        self.assertEqual(
+            [],
+            check_protected_branch.check_push_refs([f"refs/tags/v0.6.2 {oid_a} refs/tags/v0.6.2 {'0' * 40}"]),
+        )
+        self.assertEqual(
+            1,
+            len(check_protected_branch.check_push_refs([f"refs/heads/main {oid_a} refs/heads/main {oid_b}"])),
+        )
+        self.assertEqual(
+            1,
+            len(check_protected_branch.check_push_refs([f"refs/heads/dev {oid_a} refs/heads/main {oid_b}"])),
+        )
 
 
 if __name__ == "__main__":
