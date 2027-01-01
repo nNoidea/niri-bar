@@ -6,6 +6,14 @@ Sections use two categories (omitting whichever has no entries, and omitting int
 - **New**: new features and noticeable user-facing improvements (such as lower memory usage or faster performance).
 - **Maintenance**: bug fixes, dependency updates, and internal hardening.
 
+## 0.6.5
+
+### Maintenance
+- Improved icon texture caching: served resolved icons directly from a byte-budgeted cache without re-running background disk lookups on workspace switches or button rebuilds, shared cached textures across PIDs for the same app, and kept background re-checks only for fallback icons.
+- Fixed Bluetooth toggle timeouts and power-off behavior: executed `bluetoothctl` and `rfkill` directly instead of via `sh -c` so timed-out commands are actually killed without leaving orphan processes, and blocked Bluetooth via `rfkill` on power off.
+- Stopped following external `StatusNotifierWatcher` instances once `niri-bar` acquires the tray watcher bus name.
+- Coalesced monitor layout bursts and overlapping Niri output refreshes, and deduplicated hot-reload directory monitors when symlinked config and style files share a folder.
+
 ## 0.6.4
 
 ### New

@@ -316,7 +316,9 @@ pub fn connect_monitor_and_sleep_signals(
     // Monitor hotplug signals via GDK4's `display.monitors()` ListModel.
     // Every signal triggers an off-thread `refresh_outputs_async` so the Niri snapshot
     // postdates it; released Niri versions do not send `OutputsChanged`.
-    let on_layout: Rc<dyn Fn()> = {
+    // Coalesce synchronous property bursts (geometry + scale-factor + scale arrive together
+    // in a single Wayland commit) onto one idle callback.
+    let on_layout: Rc<dyn Fn()> = coalesce_on_idle({
         let sched = Rc::clone(schedule_reconcile);
         let niri = Arc::clone(niri);
         Rc::new(move || {
@@ -324,7 +326,7 @@ pub fn connect_monitor_and_sleep_signals(
             niri.refresh_outputs_async();
             sched();
         })
-    };
+    });
     for monitor in display_monitors(display) {
         watch_monitor_layout(&monitor, &on_layout);
     }
@@ -349,6 +351,22 @@ pub fn connect_monitor_and_sleep_signals(
         });
 }
 
+/// Coalesce synchronous bursts on the GTK main thread into one idle run of `cb`.
+fn coalesce_on_idle(cb: Rc<dyn Fn()>) -> Rc<dyn Fn()> {
+    let queued = Rc::new(Cell::new(false));
+    Rc::new(move || {
+        if queued.replace(true) {
+            return;
+        }
+        let queued = Rc::clone(&queued);
+        let cb = Rc::clone(&cb);
+        glib::idle_add_local_once(move || {
+            queued.set(false);
+            cb();
+        });
+    })
+}
+
 /// Call `on_change` whenever `monitor` is moved, resized or rescaled.
 ///
 /// GDK may list a monitor before the compositor has sent its geometry (width 0), and Niri sends no
@@ -367,6 +385,34 @@ fn watch_monitor_layout(monitor: &gdk::Monitor, on_change: &Rc<dyn Fn()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_coalesce_on_idle_merges_same_turn_layout_burst() {
+        crate::util::run_gtk_test(|| {
+            let calls = Rc::new(Cell::new(0));
+            let calls_cb = Rc::clone(&calls);
+            let trigger = coalesce_on_idle(Rc::new(move || calls_cb.set(calls_cb.get() + 1)));
+
+            // Simulate geometry + scale-factor + scale firing in one Wayland commit.
+            trigger();
+            trigger();
+            trigger();
+            assert_eq!(calls.get(), 0, "callback must be deferred to idle");
+
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            assert_eq!(calls.get(), 1, "same-turn burst must coalesce into one refresh");
+
+            // A later change must still fire.
+            trigger();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            assert_eq!(calls.get(), 2, "subsequent layout change must fire again");
+        });
+    }
 
     #[test]
     fn test_layout_changes_of_a_known_monitor_are_reported() {

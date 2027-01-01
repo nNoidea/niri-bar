@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "niri-bar"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "async-channel",
  "cairo-rs",

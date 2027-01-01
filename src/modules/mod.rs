@@ -433,20 +433,22 @@ pub fn should_renew_subscriptions(elapsed: Duration, fail_streak: u32) -> bool {
     elapsed >= Duration::from_secs(300) || fail_streak == 3
 }
 
-/// Run a shell command to completion. Dropping the future (e.g. on timeout) kills it.
-pub(crate) async fn run_shell_command_async(cmd: &str) {
-    let trimmed = cmd.trim();
+/// Run a single executable directly (no `sh -c` wrapper) to completion.
+/// Dropping the future (e.g. on timeout) sends SIGKILL directly to the binary,
+/// so no grandchild process can be orphaned behind a dead shell.
+pub(crate) async fn run_program_async(program: &str, args: &[&str]) {
+    let trimmed = program.trim();
     if trimmed.is_empty() {
         return;
     }
-    let mut command = tokio::process::Command::new("sh");
-    command.args(["-c", trimmed]).kill_on_drop(true);
+    let mut command = tokio::process::Command::new(trimmed);
+    command.args(args).kill_on_drop(true);
     crate::util::sanitize_child_command(&mut command);
     match command.spawn() {
         Ok(mut child) => match child.wait().await {
             Ok(status) if status.success() => {}
             Ok(status) => {
-                log_warn!("modules", "command exited with {status}: {trimmed}");
+                log_warn!("modules", "command exited with {status}: {trimmed} {}", args.join(" "));
             }
             Err(e) => {
                 log_warn!("modules", "failed waiting on command '{trimmed}': {e}");
@@ -527,14 +529,21 @@ mod tests {
     }
 
     #[test]
-    fn test_timed_out_shell_command_is_killed() {
-        let dir = crate::util::TestTempDir::new("shell-timeout");
+    fn test_timed_out_program_is_killed_directly() {
+        let dir = crate::util::TestTempDir::new("program-timeout");
+        let step1_flag = dir.join("step1");
         let pid_file = dir.join("pid");
-        let cmd = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let hang_script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+
         crate::runtime::handle().block_on(async {
-            let run = tokio::time::timeout(Duration::from_millis(500), run_shell_command_async(&cmd)).await;
-            assert!(run.is_err(), "the command must still be running at the timeout");
-            let pid = std::fs::read_to_string(&pid_file).expect("the command must have started");
+            let run = tokio::time::timeout(Duration::from_millis(500), async {
+                run_program_async("touch", &[step1_flag.to_str().unwrap()]).await;
+                run_program_async("sh", &["-c", &hang_script]).await;
+            })
+            .await;
+            assert!(run.is_err(), "step2 must still be running at the timeout");
+            assert!(step1_flag.exists(), "step1 must have completed before step2 hung");
+            let pid = std::fs::read_to_string(&pid_file).expect("step2 must have started");
             let stat = format!("/proc/{}/stat", pid.trim());
             // Gone, or dead and waiting to be reaped.
             let dead = || std::fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z "));

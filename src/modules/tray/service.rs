@@ -255,6 +255,38 @@ async fn unique_owner(dbus_proxy: Option<&DBusProxy<'_>>, name: &str) -> String 
     name.to_string()
 }
 
+/// Tracks background tasks following external `StatusNotifierWatcher` instances.
+/// Aborts a follower as soon as `niri-bar` takes over that watcher name, and aborts
+/// all remaining followers when the tray session ends.
+#[derive(Default)]
+struct WatcherFollowers {
+    handles: HashMap<&'static str, tokio::task::JoinHandle<()>>,
+}
+
+impl WatcherFollowers {
+    fn insert(&mut self, watcher: &'static str, handle: tokio::task::JoinHandle<()>) {
+        if let Some(old) = self.handles.insert(watcher, handle) {
+            old.abort();
+        }
+    }
+
+    fn abort_for(&mut self, watcher: &str) -> bool {
+        if let Some(handle) = self.handles.remove(watcher) {
+            handle.abort();
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for WatcherFollowers {
+    fn drop(&mut self) {
+        for (_, handle) in self.handles.drain() {
+            handle.abort();
+        }
+    }
+}
+
 /// Mirror the items of another tray host's watcher while it owns `watcher`.
 ///
 /// Apps register with that watcher only, so without this their icons would be missing until it
@@ -268,6 +300,11 @@ async fn follow_other_watcher(
     reg_tx: &RegTx,
 ) {
     use futures_util::StreamExt;
+    if let Some(me) = conn.unique_name() {
+        if unique_owner(dbus_proxy, watcher).await == me.as_str() {
+            return;
+        }
+    }
     let limit = Duration::from_secs(2);
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
@@ -468,7 +505,9 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
         }
     };
 
+    let my_unique_name = conn.unique_name().map(|n| n.as_str().to_string());
     let mut session_tasks = DbusSubscriptions::new(Vec::new());
+    let mut watcher_followers = WatcherFollowers::default();
 
     for watcher in other_watchers {
         let conn_w = conn.clone();
@@ -476,17 +515,20 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
         let host_w = host_name.clone();
         let registered_w = Arc::clone(&state.registered_items);
         let reg_tx_w = reg_item_tx.clone();
-        session_tasks.push(tokio::spawn(async move {
-            follow_other_watcher(
-                &conn_w,
-                Some(proxy_w.as_ref()),
-                watcher,
-                &host_w,
-                &registered_w,
-                &reg_tx_w,
-            )
-            .await;
-        }));
+        watcher_followers.insert(
+            watcher,
+            tokio::spawn(async move {
+                follow_other_watcher(
+                    &conn_w,
+                    Some(proxy_w.as_ref()),
+                    watcher,
+                    &host_w,
+                    &registered_w,
+                    &reg_tx_w,
+                )
+                .await;
+            }),
+        );
     }
 
     // Proactive discovery: Probe all already-running applications on DBus concurrently
@@ -556,6 +598,13 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
                 let name = args.name.as_str();
                 let old_owner = args.old_owner.as_deref().unwrap_or("");
                 let new_owner = args.new_owner.as_deref().unwrap_or("");
+
+                if !new_owner.is_empty()
+                    && my_unique_name.as_deref() == Some(new_owner)
+                    && watcher_followers.abort_for(name)
+                {
+                    log_info!("tray", "Acquired {name}; stopped following previous watcher");
+                }
 
                 if !old_owner.is_empty() && new_owner.is_empty() {
                     for k in state.disconnected_keys(name, old_owner) {
@@ -1188,6 +1237,43 @@ mod tests {
                 .unwrap();
             assert_eq!(next().await, ":1.9/StatusNotifierItem");
             follower.abort();
+        });
+    }
+
+    #[test]
+    fn test_watcher_followers_abort_on_takeover_and_drop() {
+        crate::runtime::handle().block_on(async {
+            let mut followers = WatcherFollowers::default();
+            let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+            let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+            followers.insert(
+                "org.kde.StatusNotifierWatcher",
+                tokio::spawn(async move {
+                    let _guard = tx1;
+                    std::future::pending::<()>().await;
+                }),
+            );
+            followers.insert(
+                "org.freedesktop.StatusNotifierWatcher",
+                tokio::spawn(async move {
+                    let _guard = tx2;
+                    std::future::pending::<()>().await;
+                }),
+            );
+
+            assert!(!followers.abort_for("org.example.Unrelated"));
+            assert!(followers.abort_for("org.kde.StatusNotifierWatcher"));
+            assert!(!followers.abort_for("org.kde.StatusNotifierWatcher"));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), rx1).await.is_ok(),
+                "acquired watcher follower must be aborted immediately"
+            );
+
+            drop(followers);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), rx2).await.is_ok(),
+                "remaining followers must be aborted when the session ends"
+            );
         });
     }
 

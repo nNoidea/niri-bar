@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::config::{resolve_mode, AppConfig, BluetoothConfig};
 use crate::dbus::{dbus_variant_bool, dbus_variant_str, spawn_dbus_trigger, system_bus};
 use crate::modules::{
-    run_shell_command_async, spawn_dbus_poller, BarModule, DbusPollSpec, ModuleCore, ModuleState, MouseButton,
+    run_program_async, spawn_dbus_poller, BarModule, DbusPollSpec, ModuleCore, ModuleState, MouseButton,
 };
 
 pub(crate) type BluezManagedObjects =
@@ -257,15 +257,17 @@ impl BluetoothModule {
         }
     }
 
-    pub fn toggle_command_for_state(state: &BluetoothState) -> Option<String> {
+    pub fn toggle_commands_for_state(state: &BluetoothState) -> Vec<(String, &'static [&'static str])> {
         let btctl = crate::modules::resolve_helper("bluetoothctl");
         let rfkill = crate::modules::resolve_helper("rfkill");
         match state {
-            BluetoothState::On | BluetoothState::Connected { .. } => Some(format!("{btctl} power off")),
-            BluetoothState::Off | BluetoothState::Loading => {
-                Some(format!("{rfkill} unblock bluetooth; {btctl} power on"))
+            BluetoothState::On | BluetoothState::Connected { .. } => {
+                vec![(btctl, &["power", "off"]), (rfkill, &["block", "bluetooth"])]
             }
-            BluetoothState::Absent => None,
+            BluetoothState::Off | BluetoothState::Loading => {
+                vec![(rfkill, &["unblock", "bluetooth"]), (btctl, &["power", "on"])]
+            }
+            BluetoothState::Absent => Vec::new(),
         }
     }
 
@@ -278,14 +280,16 @@ impl BluetoothModule {
                 core.notify();
                 return;
             }
-            let cmd_opt = crate::runtime::spawn_blocking(move || Self::toggle_command_for_state(&state))
+            let cmds = crate::runtime::spawn_blocking(move || Self::toggle_commands_for_state(&state))
                 .await
-                .unwrap_or(None);
-            if let Some(cmd) = cmd_opt {
-                if tokio::time::timeout(Duration::from_secs(10), run_shell_command_async(&cmd))
-                    .await
-                    .is_err()
-                {
+                .unwrap_or_default();
+            if !cmds.is_empty() {
+                let run_all = async {
+                    for (program, args) in &cmds {
+                        run_program_async(program, args).await;
+                    }
+                };
+                if tokio::time::timeout(Duration::from_secs(10), run_all).await.is_err() {
                     log_warn!("bluetooth", "Bluetooth toggle command timed out");
                 }
                 fast_poll.store(true, Ordering::SeqCst);
@@ -583,29 +587,39 @@ mod tests {
     }
 
     #[test]
-    fn test_bluetooth_toggle_command_for_state() {
-        let on_cmd = BluetoothModule::toggle_command_for_state(&BluetoothState::On).expect("On must toggle");
-        assert!(on_cmd.contains("power off"));
-        assert!(!on_cmd.contains("rfkill block"));
+    fn test_bluetooth_toggle_commands_for_state() {
+        let on_cmds = BluetoothModule::toggle_commands_for_state(&BluetoothState::On);
+        assert_eq!(on_cmds.len(), 2);
+        assert!(on_cmds[0].0.ends_with("bluetoothctl"));
+        assert_eq!(on_cmds[0].1, &["power", "off"]);
+        assert!(on_cmds[1].0.ends_with("rfkill"));
+        assert_eq!(on_cmds[1].1, &["block", "bluetooth"]);
 
-        let conn_cmd = BluetoothModule::toggle_command_for_state(&BluetoothState::Connected {
+        let conn_cmds = BluetoothModule::toggle_commands_for_state(&BluetoothState::Connected {
             count: 1,
             device_name: Some("Headset".into()),
-        })
-        .expect("Connected must toggle");
-        assert!(conn_cmd.contains("power off"));
-        assert!(!conn_cmd.contains("rfkill block"));
+        });
+        assert_eq!(conn_cmds.len(), 2);
+        assert!(conn_cmds[0].0.ends_with("bluetoothctl"));
+        assert_eq!(conn_cmds[0].1, &["power", "off"]);
+        assert!(conn_cmds[1].0.ends_with("rfkill"));
+        assert_eq!(conn_cmds[1].1, &["block", "bluetooth"]);
 
-        let off_cmd = BluetoothModule::toggle_command_for_state(&BluetoothState::Off).expect("Off must toggle");
-        assert!(off_cmd.contains("rfkill") && off_cmd.contains("unblock bluetooth;"));
-        assert!(off_cmd.contains("power on"));
+        let off_cmds = BluetoothModule::toggle_commands_for_state(&BluetoothState::Off);
+        assert_eq!(off_cmds.len(), 2);
+        assert!(off_cmds[0].0.ends_with("rfkill"));
+        assert_eq!(off_cmds[0].1, &["unblock", "bluetooth"]);
+        assert!(off_cmds[1].0.ends_with("bluetoothctl"));
+        assert_eq!(off_cmds[1].1, &["power", "on"]);
 
-        let load_cmd =
-            BluetoothModule::toggle_command_for_state(&BluetoothState::Loading).expect("Loading must toggle");
-        assert!(load_cmd.contains("rfkill") && load_cmd.contains("unblock bluetooth;"));
-        assert!(load_cmd.contains("power on"));
+        let load_cmds = BluetoothModule::toggle_commands_for_state(&BluetoothState::Loading);
+        assert_eq!(load_cmds.len(), 2);
+        assert!(load_cmds[0].0.ends_with("rfkill"));
+        assert_eq!(load_cmds[0].1, &["unblock", "bluetooth"]);
+        assert!(load_cmds[1].0.ends_with("bluetoothctl"));
+        assert_eq!(load_cmds[1].1, &["power", "on"]);
 
-        assert_eq!(BluetoothModule::toggle_command_for_state(&BluetoothState::Absent), None);
+        assert!(BluetoothModule::toggle_commands_for_state(&BluetoothState::Absent).is_empty());
     }
 
     #[test]

@@ -220,6 +220,48 @@ fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf> {
     None
 }
 
+/// Cache key for [`SHOWN`]. Omits `pid` for named windows so new instances of
+/// an already-seen app hit the cache immediately instead of blinking or storing
+/// duplicate textures under dead PIDs. Anonymous windows (`""` /
+/// `"application-x-executable"`) keep `pid` so distinct fallback apps do not collide.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ShownKey {
+    Window {
+        app_id: String,
+        pid: Option<u32>,
+        size: i32,
+    },
+    Tray {
+        name: Option<String>,
+        theme_path: Option<String>,
+        id: String,
+        size: i32,
+    },
+}
+
+impl ShownKey {
+    fn from_request(req: &IconRequest, size: i32) -> Self {
+        match *req {
+            IconRequest::Window { app_id, pid } => {
+                let anonymous = app_id.is_empty() || app_id == "application-x-executable";
+                Self::Window {
+                    app_id: app_id.to_string(),
+                    pid: anonymous.then_some(pid).flatten(),
+                    size,
+                }
+            }
+            IconRequest::Tray {
+                name, theme_path, id, ..
+            } => Self::Tray {
+                name: name.map(str::to_string),
+                theme_path: theme_path.map(str::to_string),
+                id: id.to_string(),
+                size,
+            },
+        }
+    }
+}
+
 /// Owned, disk-backed part of an [`IconRequest`], movable to the blocking thread.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum OwnedIconRequest {
@@ -271,17 +313,23 @@ struct IconPixels {
     height: i32,
     stride: usize,
     has_alpha: bool,
+    is_fallback: bool,
 }
 
 impl IconPixels {
-    fn new(pb: &Pixbuf) -> Self {
+    fn new(pb: &Pixbuf, is_fallback: bool) -> Self {
         Self {
             bytes: pb.read_pixel_bytes(),
             width: pb.width(),
             height: pb.height(),
             stride: pb.rowstride() as usize,
             has_alpha: pb.has_alpha(),
+            is_fallback,
         }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.bytes.len()
     }
 
     fn into_texture(self) -> gdk::Texture {
@@ -295,11 +343,57 @@ impl IconPixels {
 }
 
 const MAX_SHOWN_TEXTURES: usize = 128;
+const MAX_SHOWN_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+struct ShownEntry {
+    texture: gdk::Texture,
+    bytes: usize,
+    is_fallback: bool,
+}
+
+struct ShownCache {
+    entries: HashMap<ShownKey, ShownEntry>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ShownCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &ShownKey) -> Option<&ShownEntry> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: ShownKey, entry: ShownEntry) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        if entry.bytes > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        if self.entries.len() >= self.max_entries || self.total_bytes.saturating_add(entry.bytes) > self.max_bytes {
+            self.entries.clear();
+            self.total_bytes = 0;
+        }
+        self.total_bytes += entry.bytes;
+        self.entries.insert(key, entry);
+    }
+}
 
 thread_local! {
-    /// Last texture shown per request, so a rebuilt button paints at once
-    /// instead of blinking while its icon is re-resolved.
-    static SHOWN: RefCell<HashMap<(OwnedIconRequest, i32), gdk::Texture>> = RefCell::new(HashMap::new());
+    /// Bounded texture cache keyed by [`ShownKey`]. Resolved icons are served
+    /// directly without re-running disk I/O; fallback entries paint immediately
+    /// while still re-checking in the background so icons can upgrade.
+    static SHOWN: RefCell<ShownCache> = RefCell::new(ShownCache::new(MAX_SHOWN_TEXTURES, MAX_SHOWN_BYTES));
     /// Newest in-flight request per image (keyed by address); older results are dropped.
     static PENDING: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(0) };
@@ -321,13 +415,19 @@ fn update_image(img: &Image, req: &IconRequest, logical_size: i32, scale_factor:
     // Pixels delivered over D-Bus need no I/O.
     if let Some(pb) = inline_pixmap(req, target_size) {
         PENDING.with_borrow_mut(|p| p.remove(&image_key(img)));
-        img.set_paintable(Some(&IconPixels::new(&pb).into_texture()));
+        img.set_paintable(Some(&IconPixels::new(&pb, false).into_texture()));
         return;
     }
 
-    let key = (OwnedIconRequest::new(req), target_size);
-    if let Some(texture) = SHOWN.with_borrow(|shown| shown.get(&key).cloned()) {
-        img.set_paintable(Some(&texture));
+    let shown_key = ShownKey::from_request(req, target_size);
+    if let Some(entry) = SHOWN.with_borrow(|shown| shown.get(&shown_key).cloned()) {
+        img.set_paintable(Some(&entry.texture));
+        if !entry.is_fallback {
+            // Resolved icon is already cached: invalidate any older in-flight lookup and
+            // skip redundant blocking I/O on workspace switches or button rebuilds.
+            PENDING.with_borrow_mut(|p| p.remove(&image_key(img)));
+            return;
+        }
     }
 
     let token = NEXT_TOKEN.get();
@@ -335,11 +435,10 @@ fn update_image(img: &Image, req: &IconRequest, logical_size: i32, scale_factor:
     let addr = image_key(img);
     PENDING.with_borrow_mut(|p| p.insert(addr, token));
 
-    let owned = key.0.clone();
-    let job = crate::runtime::spawn_blocking(move || {
-        resolve_icon_pixbuf(&owned.borrowed(), target_size)
-            .or_else(|| pixbuf::fallback_executable_pixbuf(target_size))
-            .map(|pb| IconPixels::new(&pb))
+    let owned = OwnedIconRequest::new(req);
+    let job = crate::runtime::spawn_blocking(move || match resolve_icon_pixbuf(&owned.borrowed(), target_size) {
+        Some(pb) => Some(IconPixels::new(&pb, false)),
+        None => pixbuf::fallback_executable_pixbuf(target_size).map(|pb| IconPixels::new(&pb, true)),
     });
     let img = img.downgrade();
     glib::MainContext::default().spawn_local(async move {
@@ -354,12 +453,18 @@ fn update_image(img: &Image, req: &IconRequest, logical_size: i32, scale_factor:
         let (true, Some(pixels), Some(img)) = (is_newest, pixels, img.upgrade()) else {
             return;
         };
+        let bytes = pixels.byte_len();
+        let is_fallback = pixels.is_fallback;
         let texture = pixels.into_texture();
         SHOWN.with_borrow_mut(|shown| {
-            if shown.len() >= MAX_SHOWN_TEXTURES {
-                shown.clear();
-            }
-            shown.insert(key, texture.clone());
+            shown.insert(
+                shown_key,
+                ShownEntry {
+                    texture: texture.clone(),
+                    bytes,
+                    is_fallback,
+                },
+            );
         });
         img.set_paintable(Some(&texture));
     });
@@ -544,10 +649,76 @@ mod tests {
             }
             assert_eq!(img.paintable().unwrap().intrinsic_width(), 40);
 
-            // A rebuilt button paints the known icon immediately.
-            let rebuilt = create_app_image(second.to_str().unwrap(), 20, 2);
+            // A rebuilt button paints the known icon immediately without spawning blocking I/O.
+            let rebuilt = create_app_image_with_pid(second.to_str().unwrap(), Some(1001), 20, 2);
             assert!(rebuilt.paintable().is_some(), "known icons must not blink");
-            settle_icon(&rebuilt);
+            assert!(
+                PENDING.with_borrow(|p| !p.contains_key(&image_key(&rebuilt))),
+                "resolved cache hits must not schedule redundant blocking I/O"
+            );
+
+            // Another instance of the same app with a different PID hits the same cached texture.
+            let other_pid = create_app_image_with_pid(second.to_str().unwrap(), Some(2002), 20, 2);
+            assert!(
+                other_pid.paintable().is_some(),
+                "new PID for the same app_id must hit the texture cache immediately"
+            );
+            assert!(
+                PENDING.with_borrow(|p| !p.contains_key(&image_key(&other_pid))),
+                "different PID for a resolved app_id must not re-run blocking I/O"
+            );
+
+            // A fallback icon paints immediately on rebuild, but still re-checks in the background.
+            let missing_id = "org.example.nonexistent_icon_for_fallback_test";
+            let miss1 = create_app_image_with_pid(missing_id, Some(3003), 20, 1);
+            settle_icon(&miss1);
+            assert!(miss1.paintable().is_some(), "fallback icon must render");
+
+            let miss2 = create_app_image_with_pid(missing_id, Some(4004), 20, 1);
+            assert!(miss2.paintable().is_some(), "cached fallback must not blink");
+            assert!(
+                PENDING.with_borrow(|p| p.contains_key(&image_key(&miss2))),
+                "fallback entries must still re-check in the background so icons can upgrade"
+            );
+            settle_icon(&miss2);
+        });
+    }
+
+    #[test]
+    fn test_shown_cache_enforces_entry_and_byte_budgets() {
+        crate::util::run_gtk_test(|| {
+            let make_entry = |bytes: usize| {
+                let pixels = glib::Bytes::from_static(&[0xff; 4 * 4 * 4]);
+                let texture: gdk::Texture =
+                    gdk::MemoryTexture::new(4, 4, gdk::MemoryFormat::R8g8b8a8, &pixels, 4 * 4).upcast();
+                ShownEntry {
+                    texture,
+                    bytes,
+                    is_fallback: false,
+                }
+            };
+            let key = |name: &str| ShownKey::Window {
+                app_id: name.to_string(),
+                pid: None,
+                size: 32,
+            };
+
+            let mut cache = ShownCache::new(2, 100);
+            cache.insert(key("a"), make_entry(40));
+            cache.insert(key("b"), make_entry(40));
+            assert_eq!(cache.entries.len(), 2);
+            assert_eq!(cache.total_bytes, 80);
+
+            // Exceeding byte budget evicts before inserting.
+            cache.insert(key("c"), make_entry(40));
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.total_bytes, 40);
+            assert!(cache.get(&key("c")).is_some());
+
+            // Oversized single entry is not retained.
+            cache.insert(key("huge"), make_entry(200));
+            assert!(cache.get(&key("huge")).is_none());
+            assert_eq!(cache.total_bytes, 40);
         });
     }
 

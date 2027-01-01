@@ -9,6 +9,7 @@ pub mod viewport;
 pub use output_match::detect_monitor_output;
 pub use state::AppState;
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,11 +17,86 @@ use crate::niri::model::{Event, WindowInfo};
 use crate::niri::state::apply_state_event_with_drag;
 use crate::runtime::StopSignal;
 
+const REFRESH_IDLE: u8 = 0;
+const REFRESH_RUNNING: u8 = 1;
+const REFRESH_RERUN: u8 = 2;
+
+/// Coalesces overlapping `refresh_outputs_async` requests into at most one
+/// active IPC fetch plus a single follow-up pass when re-triggered mid-flight.
+#[derive(Default)]
+struct OutputsRefreshGate(AtomicU8);
+
+impl OutputsRefreshGate {
+    /// Returns `true` when the caller should spawn a fetch worker; returns
+    /// `false` if a worker is already active (and marks it for one rerun).
+    fn try_begin(&self) -> bool {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            match cur {
+                REFRESH_IDLE => {
+                    match self.0.compare_exchange_weak(
+                        REFRESH_IDLE,
+                        REFRESH_RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                REFRESH_RUNNING => {
+                    match self.0.compare_exchange_weak(
+                        REFRESH_RUNNING,
+                        REFRESH_RERUN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return false,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Returns `true` if another trigger arrived while the fetch was in flight,
+    /// keeping the gate in `RUNNING` for one follow-up pass; otherwise resets to `IDLE`.
+    fn finish_or_rerun(&self) -> bool {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            match cur {
+                REFRESH_RERUN => {
+                    match self.0.compare_exchange_weak(
+                        REFRESH_RERUN,
+                        REFRESH_RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                _ => {
+                    match self
+                        .0
+                        .compare_exchange_weak(cur, REFRESH_IDLE, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => return false,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct NiriService {
     pub state: Arc<Mutex<AppState>>,
     pub drag: Arc<drag::DragController>,
     pub update_tx: async_channel::Sender<()>,
     pub update_rx: async_channel::Receiver<()>,
+    outputs_refresh: Arc<OutputsRefreshGate>,
     stop: StopSignal,
 }
 
@@ -198,25 +274,34 @@ impl Drop for NiriService {
 }
 
 impl NiriService {
-    /// Best-effort outputs refetch off-thread, then nudge the main loop.
+    /// Best-effort outputs refetch off-thread, coalescing overlapping calls so a
+    /// burst of monitor signals does not open redundant Niri IPC connections.
     pub fn refresh_outputs_async(&self) {
-        if self.stop.is_stopped() {
+        if self.stop.is_stopped() || !self.outputs_refresh.try_begin() {
             return;
         }
         let state = Arc::clone(&self.state);
         let tx = self.update_tx.clone();
         let stop = self.stop.clone();
+        let gate = Arc::clone(&self.outputs_refresh);
         crate::runtime::spawn(async move {
-            match ipc::fetch_outputs().await {
-                Ok(outputs) => {
-                    if stop.is_stopped() {
-                        return;
-                    }
-                    if crate::util::lock(&state).apply_outputs_snapshot(outputs) {
-                        crate::util::nudge(&tx);
+            loop {
+                if !stop.is_stopped() {
+                    match ipc::fetch_outputs().await {
+                        Ok(outputs) => {
+                            if !stop.is_stopped() && crate::util::lock(&state).apply_outputs_snapshot(outputs) {
+                                crate::util::nudge(&tx);
+                            }
+                        }
+                        Err(e) => log_warn!("niri", "On-demand outputs refetch failed: {e}"),
                     }
                 }
-                Err(e) => log_warn!("niri", "On-demand outputs refetch failed: {e}"),
+                if !gate.finish_or_rerun() || stop.is_stopped() {
+                    if stop.is_stopped() {
+                        gate.0.store(REFRESH_IDLE, Ordering::Release);
+                    }
+                    break;
+                }
             }
         });
     }
@@ -225,6 +310,7 @@ impl NiriService {
         let (update_tx, update_rx) = async_channel::unbounded::<()>();
         let state = Arc::new(Mutex::new(AppState::default()));
         let drag = Arc::new(drag::DragController::new());
+        let outputs_refresh = Arc::new(OutputsRefreshGate::default());
         let stop = StopSignal::new();
 
         spawn_initial_fetch_task(Arc::clone(&state), update_tx.clone(), stop.clone());
@@ -235,6 +321,7 @@ impl NiriService {
             drag,
             update_tx,
             update_rx,
+            outputs_refresh,
             stop,
         }
     }
@@ -244,6 +331,7 @@ impl NiriService {
         let (update_tx, update_rx) = async_channel::unbounded::<()>();
         let state = Arc::new(Mutex::new(AppState::default()));
         let drag = Arc::new(drag::DragController::new());
+        let outputs_refresh = Arc::new(OutputsRefreshGate::default());
         let stop = StopSignal::new();
         stop.stop();
         Self {
@@ -251,6 +339,7 @@ impl NiriService {
             drag,
             update_tx,
             update_rx,
+            outputs_refresh,
             stop,
         }
     }
@@ -263,6 +352,21 @@ fn ok_logged<T>(res: Result<T, String>, ctx: &str) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_outputs_refresh_gate_coalesces_bursts_and_reruns_once() {
+        let gate = OutputsRefreshGate::default();
+        assert!(gate.try_begin(), "first trigger must spawn a worker");
+        assert!(!gate.try_begin(), "concurrent trigger must coalesce into rerun");
+        assert!(!gate.try_begin(), "additional triggers while running stay coalesced");
+
+        assert!(gate.finish_or_rerun(), "queued trigger must trigger one follow-up pass");
+        assert!(
+            !gate.finish_or_rerun(),
+            "after follow-up pass with no new triggers, gate must return to idle"
+        );
+        assert!(gate.try_begin(), "fresh trigger after idle must spawn again");
+    }
 
     #[test]
     fn test_niri_listener_shutdown_does_not_lose_wakeup_between_check_and_select() {

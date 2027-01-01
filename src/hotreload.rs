@@ -156,15 +156,30 @@ fn linked_files(dir: &Path) -> Vec<(PathBuf, &'static str)> {
 }
 
 fn monitor_linked_files(dir: &Path, on_change: &Rc<dyn Fn(&'static str)>) -> Vec<gio::FileMonitor> {
-    linked_files(dir)
+    // Group linked files by parent directory so symlinking both config.toml and
+    // style.css into the same dotfiles folder creates a single directory monitor.
+    let mut by_parent: std::collections::HashMap<PathBuf, Vec<(PathBuf, &'static str)>> =
+        std::collections::HashMap::new();
+    for (real, name) in linked_files(dir) {
+        if let Some(parent) = real.parent() {
+            by_parent.entry(parent.to_path_buf()).or_default().push((real, name));
+        }
+    }
+
+    by_parent
         .into_iter()
-        .filter_map(|(real, name)| {
-            let monitor = monitor_dir(real.parent()?)?;
+        .filter_map(|(parent, targets)| {
+            let monitor = monitor_dir(&parent)?;
             let on_change = Rc::clone(on_change);
             monitor.connect_changed(move |_, file, other, event| {
-                let is_target = |f: &gio::File| f.path().as_deref() == Some(real.as_path());
-                if is_watched_file_event(event) && (is_target(file) || other.is_some_and(is_target)) {
-                    on_change(name);
+                if !is_watched_file_event(event) {
+                    return;
+                }
+                let matches_path = |f: &gio::File, expected: &Path| f.path().as_deref() == Some(expected);
+                for (real, name) in &targets {
+                    if matches_path(file, real) || other.is_some_and(|o| matches_path(o, real)) {
+                        on_change(name);
+                    }
                 }
             });
             Some(monitor)
@@ -301,6 +316,30 @@ mod tests {
             seen.borrow_mut().clear();
             fs::write(&second, "b").unwrap();
             wait_for_change("editing the new link target");
+        });
+    }
+
+    #[test]
+    fn test_symlinks_into_same_dotfiles_dir_share_one_monitor() {
+        crate::util::run_gtk_test(|| {
+            let tmp = crate::util::TestTempDir::new("hotreload-shared-parent");
+            let (config_dir, dotfiles) = (tmp.join("niri-bar"), tmp.join("dotfiles"));
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::create_dir_all(&dotfiles).unwrap();
+            let cfg_real = dotfiles.join("config.toml");
+            let css_real = dotfiles.join("style.css");
+            fs::write(&cfg_real, "a").unwrap();
+            fs::write(&css_real, "b").unwrap();
+            std::os::unix::fs::symlink(&cfg_real, config_dir.join("config.toml")).unwrap();
+            std::os::unix::fs::symlink(&css_real, config_dir.join("style.css")).unwrap();
+
+            let cb: Rc<dyn Fn(&'static str)> = Rc::new(|_| {});
+            let monitors = monitor_linked_files(&config_dir, &cb);
+            assert_eq!(
+                monitors.len(),
+                1,
+                "config.toml and style.css in the same dotfiles folder must share one directory monitor"
+            );
         });
     }
 
