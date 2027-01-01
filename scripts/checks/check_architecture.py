@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import re
 
-from common import RepoContext, strip_rust_comments, strip_rust_comments_and_strings
+from common import (
+    RepoContext,
+    rust_production_code,
+    strip_rust_comments,
+    strip_rust_comments_and_strings,
+)
 
 # Modules that must remain 100% GTK/GDK/layer-shell free (pure core).
 PURE_CORE_FILES = {
@@ -30,12 +35,6 @@ TOKIO_RUNTIME_RE = re.compile(
 )
 IGNORE_TEST_RE = re.compile(r"#\[ignore(?:\s*\([^\)]*\))?\]")
 INCLUDE_CONFIG_RE = re.compile(r'include_str!\s*\(\s*"(?:\.\./)*\.config')
-
-
-def _prod_section(source: str) -> str:
-    """Return the portion of a Rust file before `#[cfg(test)]`."""
-    marker = re.search(r"#\[cfg\(test\)\]", source)
-    return source[:marker.start()] if marker else source
 
 
 def run(ctx: RepoContext) -> list[str]:
@@ -67,7 +66,7 @@ def run(ctx: RepoContext) -> list[str]:
 
         code = strip_rust_comments(raw)
         code_no_strings = strip_rust_comments_and_strings(raw)
-        prod_code = strip_rust_comments_and_strings(_prod_section(raw))
+        prod_code = rust_production_code(raw)
 
         # Single logging macro surface
         if rel != "src/logger.rs" and RAW_LOGGER_EMIT_RE.search(code_no_strings):

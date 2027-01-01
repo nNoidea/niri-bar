@@ -18,7 +18,7 @@ import check_privacy
 import check_protected_branch
 import check_release_changelog
 import check_repo_integrity
-from common import RepoContext
+from common import RepoContext, strip_rust_comments_and_strings
 
 
 def make_temp_repo(files: dict[str, str | bytes]) -> tuple[tempfile.TemporaryDirectory[str], RepoContext]:
@@ -146,6 +146,36 @@ class ArchitectureCheckTest(unittest.TestCase):
             self.assertIn("include_str!", joined)
         finally:
             tmp.cleanup()
+
+    def test_scans_production_code_after_test_only_items(self) -> None:
+        source = (
+            "#[cfg(test)]\n"
+            "use std::sync::atomic::Ordering;\n"
+            "fn live() { let _ = zbus::Connection::system(); }\n"
+            "#[cfg(test)]\n"
+            "mod tests { fn t() { let _ = tokio::runtime::Runtime::new(); } }\n"
+        )
+        tmp, ctx = make_temp_repo({"ARCHITECTURE.md": "service.rs\n", "src/service.rs": source})
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("zbus::Connection::system()", violations[0])
+        finally:
+            tmp.cleanup()
+
+    def test_masking_handles_urls_raw_strings_chars_and_lifetimes(self) -> None:
+        source = (
+            'let a = "https://example.com/{"; keep_one();\n'
+            'let b = r#"quote " and // slashes"#; keep_two();\n'
+            "let c = '\"'; let d = '{'; keep_three::<'static>();\n"
+            "/* outer /* nested */ hidden() */ keep_four(); // hidden()\n"
+        )
+        code = strip_rust_comments_and_strings(source)
+        self.assertEqual(len(source), len(code))
+        for kept in ("keep_one", "keep_two", "keep_three::<'static>", "keep_four"):
+            self.assertIn(kept, code)
+        for hidden in ("example.com", "slashes", "hidden", "{"):
+            self.assertNotIn(hidden, code)
 
 
 class RepoIntegrityCheckTest(unittest.TestCase):
