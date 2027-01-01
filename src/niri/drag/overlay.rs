@@ -257,15 +257,14 @@ fn apply_cursor_to_windows(cursor: Option<&gdk::Cursor>, apply_to_source: Option
     }
 }
 
-pub fn apply_drag_cursor_globally(icon_key: &str, size: i32, source_button: Option<&Button>) {
+pub fn apply_drag_cursor_globally(size: i32, source_button: Option<&Button>) {
     let size = if size <= 0 { 20 } else { size };
     let texture_opt = source_button
         .and_then(|b| b.child())
         .and_then(|c| c.downcast::<gtk::Image>().ok())
         .and_then(|img| img.paintable())
         .and_then(|p| p.downcast::<gdk::Texture>().ok())
-        .and_then(|tex| scale_texture_to_square(&tex, size))
-        .or_else(|| crate::icon::load_pixbuf_at_size(icon_key, size).map(|pb| gdk::Texture::for_pixbuf(&pb)));
+        .and_then(|tex| scale_texture_to_square(&tex, size));
 
     if let Some(texture) = texture_opt {
         if let Some(display) = gdk::Display::default() {
@@ -324,7 +323,7 @@ mod tests {
             source_btn.set_child(Some(&img));
             win.set_child(Some(&source_btn));
 
-            apply_drag_cursor_globally("org.example.App", 24, Some(&source_btn));
+            apply_drag_cursor_globally(24, Some(&source_btn));
 
             assert!(win.cursor().is_some(), "Window widget cursor must be set");
             assert!(
@@ -434,6 +433,9 @@ mod tests {
             let (tx, _rx) = async_channel::unbounded();
             let source_btn = Button::new();
             source_btn.add_css_class("is-dragging");
+            let pixels = glib::Bytes::from_static(&[0xff; 32 * 32 * 4]);
+            let icon = gdk::MemoryTexture::new(32, 32, gdk::MemoryFormat::R8g8b8a8, &pixels, 32 * 4);
+            source_btn.set_child(Some(&gtk::Image::from_paintable(Some(&icon))));
 
             drag.set_for_test(Some(GlobalDragState {
                 window_id: 99,
@@ -485,7 +487,7 @@ mod tests {
                 }
             });
 
-            apply_drag_cursor_globally("org.example.App", 24, Some(&source_btn));
+            apply_drag_cursor_globally(24, Some(&source_btn));
             DRAG_OVERS.with(|cell| {
                 let windows = cell.borrow();
                 let overlay = &windows[0];
@@ -525,7 +527,7 @@ mod tests {
             win.set_visible(true);
             gtk::prelude::WidgetExt::realize(&win);
 
-            apply_drag_cursor_globally("org.example.App", 24, Some(&source_btn));
+            apply_drag_cursor_globally(24, Some(&source_btn));
 
             let cursor = source_btn.cursor().expect("Drag cursor must be set");
             assert_eq!((cursor.hotspot_x(), cursor.hotspot_y()), (12, 12));

@@ -433,13 +433,14 @@ pub fn should_renew_subscriptions(elapsed: Duration, fail_streak: u32) -> bool {
     elapsed >= Duration::from_secs(300) || fail_streak == 3
 }
 
+/// Run a shell command to completion. Dropping the future (e.g. on timeout) kills it.
 pub(crate) async fn run_shell_command_async(cmd: &str) {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return;
     }
     let mut command = tokio::process::Command::new("sh");
-    command.args(["-c", trimmed]);
+    command.args(["-c", trimmed]).kill_on_drop(true);
     crate::util::sanitize_child_command(&mut command);
     match command.spawn() {
         Ok(mut child) => match child.wait().await {
@@ -523,6 +524,28 @@ mod tests {
             "/bin/example-tool"
         );
         assert_eq!(resolve_helper_with("example-tool", None, |_| false), "example-tool");
+    }
+
+    #[test]
+    fn test_timed_out_shell_command_is_killed() {
+        let dir = crate::util::TestTempDir::new("shell-timeout");
+        let pid_file = dir.join("pid");
+        let cmd = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        crate::runtime::handle().block_on(async {
+            let run = tokio::time::timeout(Duration::from_millis(500), run_shell_command_async(&cmd)).await;
+            assert!(run.is_err(), "the command must still be running at the timeout");
+            let pid = std::fs::read_to_string(&pid_file).expect("the command must have started");
+            let stat = format!("/proc/{}/stat", pid.trim());
+            // Gone, or dead and waiting to be reaped.
+            let dead = || std::fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z "));
+            for _ in 0..100 {
+                if dead() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the timed-out command is still running");
+        });
     }
 
     #[test]

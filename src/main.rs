@@ -45,30 +45,30 @@ const EMBEDDED_FONT: &[u8] = include_bytes!("../resources/NerdFont-Regular.ttf")
 /// Handle CLI flags before GTK or logger init so `--help` and `--version` work headless.
 /// Returns `Some(exit_code)` if a CLI flag was handled, or `None` to continue starting the bar.
 fn cli_flags(args: &[String]) -> Option<i32> {
-    for a in &args[1..] {
-        match a.as_str() {
-            "--version" | "-V" | "-v" => {
-                println!("niri-bar v{}", env!("CARGO_PKG_VERSION"));
-                return Some(0);
+    match args.get(1)?.as_str() {
+        "--version" | "-V" | "-v" => {
+            println!("niri-bar v{}", env!("CARGO_PKG_VERSION"));
+            Some(0)
+        }
+        "--help" | "-h" => {
+            println!(
+                "niri-bar v{}\n\nUSAGE:\n    niri-bar [OPTIONS]\n\nOPTIONS:\n    -h, --help       Print this help\n    -v, -V, --version Print version\n        --check      Validate config + CSS and exit (0 ok, 1 error)\n\nENV:\n    NIRI_SOCKET      Niri IPC socket (set by Niri)\n    NIRI_BAR_DEBUG=1 Verbose debug logs\n    RUST_LOG=debug   Verbose debug logs\n\nCONFIG:\n    ~/.config/niri-bar/config.toml (see resources/config.default.toml)\n    ~/.config/niri-bar/style.css",
+                env!("CARGO_PKG_VERSION")
+            );
+            Some(0)
+        }
+        "--check" => {
+            if run_check_cli() {
+                Some(0)
+            } else {
+                Some(1)
             }
-            "--help" | "-h" => {
-                println!(
-                    "niri-bar v{}\n\nUSAGE:\n    niri-bar [OPTIONS]\n\nOPTIONS:\n    -h, --help       Print this help\n    -v, -V, --version Print version\n        --check      Validate config + CSS and exit (0 ok, 1 error)\n\nENV:\n    NIRI_SOCKET      Niri IPC socket (set by Niri)\n    NIRI_BAR_DEBUG=1 Verbose debug logs\n    RUST_LOG=debug   Verbose debug logs\n\nCONFIG:\n    ~/.config/niri-bar/config.toml (see resources/config.default.toml)\n    ~/.config/niri-bar/style.css",
-                    env!("CARGO_PKG_VERSION")
-                );
-                return Some(0);
-            }
-            "--check" => {
-                if run_check_cli() {
-                    return Some(0);
-                } else {
-                    return Some(1);
-                }
-            }
-            _ => {}
+        }
+        other => {
+            eprintln!("niri-bar: unknown option '{other}' (see --help)");
+            Some(2)
         }
     }
-    None
 }
 
 fn check_file_with(
@@ -170,7 +170,18 @@ fn ensure_single_instance() -> bool {
             );
             false
         }
-        _ => true,
+        // Without a session bus the check cannot be made; a bar is better than none.
+        Ok(Err(e)) => {
+            log_warn!("startup", "Could not check for another running instance: {e}");
+            true
+        }
+        Err(_) => {
+            log_warn!(
+                "startup",
+                "Could not check for another running instance: session bus timed out"
+            );
+            true
+        }
     }
 }
 
@@ -387,6 +398,11 @@ mod tests {
         assert_eq!(cli_flags(&args(&["niri-bar", "-v"])), Some(0));
         assert_eq!(cli_flags(&args(&["niri-bar", "--help"])), Some(0));
         assert!(cli_flags(&args(&["niri-bar", "--check"])).is_some());
+        assert_eq!(
+            cli_flags(&args(&["niri-bar", "--chekc"])),
+            Some(2),
+            "a mistyped flag must not start a second bar"
+        );
     }
 
     /// Another owner on the session bus → refuse. Holds the name on a

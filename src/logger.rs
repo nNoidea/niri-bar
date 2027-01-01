@@ -6,7 +6,56 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::{Mutex, OnceLock};
 
 /// Persistent log file — written alongside stderr and journal so logs are always available
-static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
+static LOG_FILE: Mutex<Option<LogSink>> = Mutex::new(None);
+
+/// Size cap of the live log file; one backup of the same size is kept.
+const MAX_LOG_LEN: u64 = 5 * 1024 * 1024;
+
+/// Log file that rotates while running: it lives in `$XDG_RUNTIME_DIR` (RAM),
+/// so a long session must not grow it without bound.
+struct LogSink {
+    file: File,
+    path: std::path::PathBuf,
+    len: u64,
+    max_len: u64,
+}
+
+impl LogSink {
+    fn open(path: std::path::PathBuf, max_len: u64) -> Option<Self> {
+        let file = open_log_file_at(&path)?;
+        let len = file.metadata().map_or(0, |m| m.len());
+        Some(Self {
+            file,
+            path,
+            len,
+            max_len,
+        })
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let line_len = line.len() as u64 + 1;
+        if self.len > 0 && self.len + line_len > self.max_len {
+            self.rotate();
+        }
+        write_line_best_effort(&mut self.file, line);
+        self.len += line_len;
+    }
+
+    /// Never logs: called with `LOG_FILE` locked.
+    fn rotate(&mut self) {
+        if std::fs::rename(&self.path, backup_path(&self.path)).is_err() {
+            // No backup possible: drop old lines rather than grow without bound.
+            let _ = self.file.set_len(0);
+        } else if let Some(file) = open_log_file_at(&self.path) {
+            self.file = file;
+        }
+        self.len = 0;
+    }
+}
+
+fn backup_path(log_path: &std::path::Path) -> std::path::PathBuf {
+    log_path.with_extension("log.1")
+}
 
 /// Systemd journal socket — sends structured log datagrams directly to systemd-journald
 static JOURNAL_SOCKET: Mutex<Option<UnixDatagram>> = Mutex::new(None);
@@ -87,9 +136,8 @@ pub fn emit(level: &str, tag: &str, content: &str) {
 
     // 2. Output to log file
     if let Ok(mut guard) = LOG_FILE.lock() {
-        if let Some(ref mut file) = *guard {
-            let _ = writeln!(file, "{}", formatted);
-            let _ = file.flush();
+        if let Some(ref mut sink) = *guard {
+            sink.write_line(&formatted);
         }
     }
 
@@ -176,8 +224,7 @@ fn open_log_file_at(log_path: &std::path::Path) -> Option<File> {
             return None;
         }
         if should_rotate_log(meta.len()) {
-            let backup = log_path.with_extension("log.1");
-            let _ = std::fs::rename(log_path, &backup);
+            let _ = std::fs::rename(log_path, backup_path(log_path));
         }
     }
     OpenOptions::new()
@@ -188,14 +235,13 @@ fn open_log_file_at(log_path: &std::path::Path) -> Option<File> {
         .ok()
 }
 
-fn open_log_file() -> Option<File> {
-    let log_path = log_file_path()?;
-    open_log_file_at(&log_path)
+fn open_log_file() -> Option<LogSink> {
+    LogSink::open(log_file_path()?, MAX_LOG_LEN)
 }
 
 /// Pure rotation decision for tests: true when `len` exceeds the 5MB cap.
 pub fn should_rotate_log(len: u64) -> bool {
-    len > 5 * 1024 * 1024
+    len > MAX_LOG_LEN
 }
 
 fn open_journal_socket() -> Option<UnixDatagram> {
@@ -207,14 +253,14 @@ fn open_journal_socket() -> Option<UnixDatagram> {
 /// Initialize stderr + file + journald logging and install the panic hook.
 ///
 /// Log file: `$XDG_RUNTIME_DIR/niri-bar.log`, falling back to
-/// per-UID `/tmp/niri-bar-<uid>.log` (symlinks refused). Rotated at 5MB.
+/// per-UID `/tmp/niri-bar-<uid>.log` (symlinks refused). Rotated at 5MB, including while running.
 /// Journald via `/run/systemd/journal/socket` when present.
 /// Panics are reported as `FATAL PANIC` with location.
 pub fn init_logger() {
     // Open the persistent log file
-    if let Some(file) = open_log_file() {
+    if let Some(sink) = open_log_file() {
         if let Ok(mut guard) = LOG_FILE.lock() {
-            *guard = Some(file);
+            *guard = Some(sink);
         }
     }
 
@@ -353,6 +399,47 @@ mod tests {
             open_log_file_at(&link_path).is_none(),
             "Symlink log target must be refused"
         );
+    }
+
+    #[test]
+    fn test_log_rotates_while_running_and_stays_bounded() {
+        const MAX: u64 = 1000;
+        let dir = crate::util::TestTempDir::new("logger_rotate");
+        let path = dir.join("niri-bar.log");
+        let backup = dir.join("niri-bar.log.1");
+        let mut sink = LogSink::open(path.clone(), MAX).expect("log file must open");
+        let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+
+        for i in 0..200 {
+            sink.write_line(&format!("line {i:03} {}", "x".repeat(40)));
+            assert!(size(&path) <= MAX, "live log exceeded cap at line {i}: {}", size(&path));
+            assert!(
+                size(&backup) <= MAX,
+                "backup exceeded cap at line {i}: {}",
+                size(&backup)
+            );
+        }
+
+        // Rotation loses nothing at the seam: backup + live end with consecutive lines.
+        let all = std::fs::read_to_string(&backup).unwrap() + &std::fs::read_to_string(&path).unwrap();
+        let ids: Vec<u32> = all.lines().map(|l| l[5..8].parse().unwrap()).collect();
+        assert_eq!(ids.last(), Some(&199));
+        assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "lines lost across rotation");
+    }
+
+    #[test]
+    fn test_log_stays_bounded_when_backup_cannot_be_written() {
+        const MAX: u64 = 1000;
+        let dir = crate::util::TestTempDir::new("logger_norename");
+        let path = dir.join("niri-bar.log");
+        // A directory at the backup path makes the rename fail.
+        std::fs::create_dir(dir.join("niri-bar.log.1")).unwrap();
+        let mut sink = LogSink::open(path.clone(), MAX).expect("log file must open");
+        for _ in 0..100 {
+            sink.write_line(&"x".repeat(50));
+            assert!(std::fs::metadata(&path).unwrap().len() <= MAX);
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > 0, "logging must continue");
     }
 
     #[test]

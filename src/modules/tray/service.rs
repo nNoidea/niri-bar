@@ -166,15 +166,13 @@ impl TrayService {
 
     pub fn subscribe(&self) -> (async_channel::Receiver<TrayEvent>, Vec<TrayItemSnapshot>) {
         let (tx, rx) = async_channel::unbounded();
-        let current_items = {
-            let guard = crate::util::lock(&self.items);
-            guard
-                .iter()
-                .map(|(k, (item, menu))| (k.clone(), item.clone(), menu.clone()))
-                .collect()
-        };
-
+        // Subscribe before taking the snapshot. Writers store an item and then broadcast it, so
+        // the other order loses an item added in between. An item seen twice is replaced.
         crate::util::lock(&self.subscribers).push(tx);
+        let current_items = crate::util::lock(&self.items)
+            .iter()
+            .map(|(k, (item, menu))| (k.clone(), item.clone(), menu.clone()))
+            .collect();
         (rx, current_items)
     }
 
@@ -227,6 +225,114 @@ impl TrayService {
     }
 }
 
+/// Record `{bus}{path}` as registered and hand it to the session loop. Returns `false` if it was
+/// already known or the session is gone.
+///
+/// Waits for room in the queue: a dropped registration would hide the app's icon until the app
+/// restarts, because the key stays in `registered` and apps register only once.
+async fn queue_registration(registered: &Mutex<HashSet<String>>, reg_tx: &RegTx, bus: &str, path: &str) -> bool {
+    let key = format!("{bus}{path}");
+    if !crate::util::lock(registered).insert(key.clone()) {
+        return false;
+    }
+    if let Err(e) = reg_tx.send((bus.to_string(), path.to_string(), key.clone())).await {
+        log_warn!("tray", "Dropped registration for {key}: {e}");
+        crate::util::lock(registered).remove(&key);
+        return false;
+    }
+    true
+}
+
+/// Unique bus name that owns `name`, or `name` itself when it cannot be resolved.
+async fn unique_owner(dbus_proxy: Option<&DBusProxy<'_>>, name: &str) -> String {
+    if !name.starts_with(':') {
+        if let (Some(proxy), Ok(bus)) = (dbus_proxy, zbus::names::BusName::try_from(name)) {
+            if let Ok(Ok(owner)) = tokio::time::timeout(Duration::from_millis(100), proxy.get_name_owner(bus)).await {
+                return owner.to_string();
+            }
+        }
+    }
+    name.to_string()
+}
+
+/// Mirror the items of another tray host's watcher while it owns `watcher`.
+///
+/// Apps register with that watcher only, so without this their icons would be missing until it
+/// exits and our queued name request takes over.
+async fn follow_other_watcher(
+    conn: &Connection,
+    dbus_proxy: Option<&DBusProxy<'_>>,
+    watcher: &'static str,
+    host_name: &str,
+    registered: &Mutex<HashSet<String>>,
+    reg_tx: &RegTx,
+) {
+    use futures_util::StreamExt;
+    let limit = Duration::from_secs(2);
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(watcher)
+        .member("StatusNotifierItemRegistered")
+        .path("/StatusNotifierWatcher")
+        .build();
+    let Ok(rule) = rule else { return };
+    // Listen before reading the list, so an app registering in between is not missed.
+    let mut signals = match crate::dbus::match_stream(rule, conn, limit).await {
+        Ok(s) => s,
+        Err(e) => {
+            log_warn!("tray", "Could not listen to the existing watcher {watcher}: {e}");
+            return;
+        }
+    };
+
+    let path = "/StatusNotifierWatcher";
+    let host_args = (host_name,);
+    let host_call = conn.call_method(
+        Some(watcher),
+        path,
+        Some(watcher),
+        "RegisterStatusNotifierHost",
+        &host_args,
+    );
+    if !matches!(tokio::time::timeout(limit, host_call).await, Ok(Ok(_))) {
+        log_debug!("tray", "Existing watcher {watcher} did not accept our host");
+    }
+
+    let list_args = (watcher, "RegisteredStatusNotifierItems");
+    let list_call = conn.call_method(
+        Some(watcher),
+        path,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &list_args,
+    );
+    let mut services: Vec<String> = match tokio::time::timeout(limit, list_call).await {
+        Ok(Ok(reply)) => reply
+            .body()
+            .deserialize::<zbus::OwnedVariant>()
+            .ok()
+            .and_then(|v| Vec::<String>::try_from(v).ok())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    loop {
+        for service in services.drain(..) {
+            let (bus, item_path, _) = parse_item_address(&service, None);
+            if bus.is_empty() {
+                continue;
+            }
+            let bus = unique_owner(dbus_proxy, &bus).await;
+            queue_registration(registered, reg_tx, &bus, &item_path).await;
+        }
+        match signals.next().await {
+            Some(Ok(msg)) => services.extend(msg.body().deserialize::<String>().ok()),
+            Some(Err(_)) => {}
+            None => return,
+        }
+    }
+}
+
 /// DBus Watcher Object exporting `org.kde.StatusNotifierWatcher`
 struct StatusNotifierWatcher {
     registered_items: Arc<Mutex<HashSet<String>>>,
@@ -253,21 +359,12 @@ impl StatusNotifierWatcher {
             key
         );
 
-        if !crate::util::lock(&self.registered_items).insert(key.clone()) {
+        if !queue_registration(&self.registered_items, &self.item_registered_tx, effective_bus, &path).await {
             return Ok(());
         }
-
+        // Signal emissions have no listeners when nobody watches — silent by convention.
         let _ = Self::status_notifier_item_registered(&emitter, &key).await;
         let _ = self.registered_status_notifier_items_changed(&emitter).await;
-        // Signal emissions have no listeners when nobody watches — silent by
-        // convention. The registration itself must not be lost, so log it.
-        if let Err(e) = self
-            .item_registered_tx
-            .try_send((effective_bus.to_string(), path, key.clone()))
-        {
-            log_warn!("tray", "Dropped registration for {key}: {e}");
-        }
-
         Ok(())
     }
 
@@ -333,6 +430,7 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
 
     // Use empty flags so we neither steal an existing watcher nor allow
     // replacement, and instead queue politely to take over if it exits.
+    let mut other_watchers = Vec::new();
     for name in ["org.kde.StatusNotifierWatcher", "org.freedesktop.StatusNotifierWatcher"] {
         match conn
             .request_name_with_flags(name, zbus::fdo::RequestNameFlags::empty())
@@ -340,6 +438,7 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
         {
             Ok(zbus::fdo::RequestNameReply::InQueue) => {
                 log_info!("tray", "Queued behind existing watcher for {name}");
+                other_watchers.push(name);
             }
             Ok(_) => {}
             Err(e) => {
@@ -370,6 +469,25 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
     };
 
     let mut session_tasks = DbusSubscriptions::new(Vec::new());
+
+    for watcher in other_watchers {
+        let conn_w = conn.clone();
+        let proxy_w = Arc::clone(&dbus_proxy);
+        let host_w = host_name.clone();
+        let registered_w = Arc::clone(&state.registered_items);
+        let reg_tx_w = reg_item_tx.clone();
+        session_tasks.push(tokio::spawn(async move {
+            follow_other_watcher(
+                &conn_w,
+                Some(proxy_w.as_ref()),
+                watcher,
+                &host_w,
+                &registered_w,
+                &reg_tx_w,
+            )
+            .await;
+        }));
+    }
 
     // Proactive discovery: Probe all already-running applications on DBus concurrently
     {
@@ -576,18 +694,8 @@ async fn probe_single_service(
     // Resolve well-known names to unique bus name to prevent duplicate registration
     let unique_bus = if let Some(owner) = owner_hint.filter(|o| !o.is_empty()) {
         owner.to_string()
-    } else if !service.starts_with(':') {
-        match (dbus_proxy, zbus::names::BusName::try_from(service)) {
-            (Some(proxy), Ok(bn)) => {
-                match tokio::time::timeout(Duration::from_millis(100), proxy.get_name_owner(bn)).await {
-                    Ok(Ok(owner)) => owner.to_string(),
-                    _ => service.to_string(),
-                }
-            }
-            _ => service.to_string(),
-        }
     } else {
-        service.to_string()
+        unique_owner(dbus_proxy, service).await
     };
 
     if conn
@@ -626,15 +734,10 @@ async fn probe_single_service(
             || probe_prop(conn, service, path.as_str(), "org.kde.StatusNotifierItem", "Status").await;
 
         if is_sni {
-            let key = format!("{unique_bus}{path}");
-            if !crate::util::lock(reg_items_set).insert(key.clone()) {
-                return;
+            if queue_registration(reg_items_set, reg_tx, &unique_bus, &path).await {
+                log_info!("tray", "Proactively discovered SNI service: {unique_bus}{path}");
             }
-            log_info!("tray", "Proactively discovered SNI service: {}", key);
-            if let Err(e) = reg_tx.try_send((unique_bus, path, key.clone())) {
-                log_warn!("tray", "Dropped proactive discovery for {key}: {e}");
-            }
-            break;
+            return;
         }
     }
 }
@@ -962,6 +1065,130 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             "Active".to_string()
         }
+    }
+
+    #[test]
+    fn test_full_registration_queue_delays_items_instead_of_losing_them() {
+        crate::runtime::handle().block_on(async {
+            let registered = Arc::new(Mutex::new(HashSet::new()));
+            let (reg_tx, mut reg_rx) = mpsc::channel(1);
+            let set = Arc::clone(&registered);
+            let producer = tokio::spawn(async move {
+                for i in 0..5 {
+                    assert!(queue_registration(&set, &reg_tx, &format!(":1.{i}"), "/StatusNotifierItem").await);
+                }
+                assert!(!queue_registration(&set, &reg_tx, ":1.0", "/StatusNotifierItem").await);
+            });
+            let mut got = Vec::new();
+            while let Some((bus, _, _)) = reg_rx.recv().await {
+                got.push(bus);
+            }
+            producer.await.unwrap();
+            assert_eq!(got, [":1.0", ":1.1", ":1.2", ":1.3", ":1.4"]);
+
+            // With the session gone the key must not stay behind and block a later retry.
+            let (closed_tx, closed_rx) = mpsc::channel(1);
+            drop(closed_rx);
+            assert!(!queue_registration(&registered, &closed_tx, ":1.9", "/StatusNotifierItem").await);
+            assert!(!crate::util::lock(&registered).contains(":1.9/StatusNotifierItem"));
+        });
+    }
+
+    #[test]
+    fn test_subscriber_is_added_before_the_snapshot_is_taken() {
+        let svc = Arc::new(TrayService::new_for_test());
+        // While the items are locked the snapshot cannot be taken, so the subscriber showing up
+        // now proves that an item added around `subscribe` is at least broadcast to it.
+        let items = crate::util::lock(&svc.items);
+        let svc_c = Arc::clone(&svc);
+        let subscriber = std::thread::spawn(move || svc_c.subscribe());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while svc.subscriber_count() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let count = svc.subscriber_count();
+        drop(items);
+        let _subscription = subscriber.join().unwrap();
+        assert_eq!(
+            count, 1,
+            "snapshot was taken before subscribing; items in between are lost"
+        );
+    }
+
+    /// Accepts match rules, which a bus connection needs before it can listen to signals.
+    struct FakeBus;
+
+    #[interface(name = "org.freedesktop.DBus")]
+    impl FakeBus {
+        fn add_match(&self, _rule: &str) {}
+        fn remove_match(&self, _rule: &str) {}
+    }
+
+    struct OtherWatcher {
+        host: Arc<Mutex<Option<String>>>,
+    }
+
+    #[interface(name = "org.kde.StatusNotifierWatcher")]
+    impl OtherWatcher {
+        fn register_status_notifier_host(&mut self, service: &str) {
+            *crate::util::lock(&self.host) = Some(service.to_string());
+        }
+
+        #[zbus(property)]
+        fn registered_status_notifier_items(&self) -> Vec<String> {
+            vec![
+                ":1.7/StatusNotifierItem".into(),
+                ":1.8/org/ayatana/NotificationItem/x".into(),
+            ]
+        }
+
+        #[zbus(signal)]
+        async fn status_notifier_item_registered(emitter: &SignalEmitter<'_>, service: &str) -> zbus::Result<()>;
+    }
+
+    #[test]
+    fn test_items_of_another_watcher_are_followed() {
+        crate::runtime::handle().block_on(async {
+            let (client_stream, server_stream) = tokio::net::UnixStream::pair().unwrap();
+            let guid = "0123456789abcdef0123456789abcdef";
+            let socket = |s| TestUnixSocket::with_counter(s, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+            let client = zbus::connection::Builder::authenticated_socket(socket(client_stream), guid)
+                .build()
+                .await
+                .unwrap();
+            let host = Arc::new(Mutex::new(None));
+            let server = zbus::connection::Builder::authenticated_socket(socket(server_stream), guid)
+                .serve_at("/org/freedesktop/DBus", FakeBus)
+                .serve_at(
+                    "/StatusNotifierWatcher",
+                    OtherWatcher {
+                        host: Arc::clone(&host),
+                    },
+                )
+                .build()
+                .await
+                .unwrap();
+
+            let registered = Arc::new(Mutex::new(HashSet::new()));
+            let (reg_tx, mut reg_rx) = mpsc::channel(8);
+            let set = Arc::clone(&registered);
+            let follower = tokio::spawn(async move {
+                let name = "org.kde.StatusNotifierWatcher";
+                follow_other_watcher(&client, None, name, "host-1", &set, &reg_tx).await;
+            });
+            let wait = Duration::from_secs(5);
+            let mut next = async || tokio::time::timeout(wait, reg_rx.recv()).await.unwrap().unwrap().2;
+            assert_eq!(next().await, ":1.7/StatusNotifierItem");
+            assert_eq!(next().await, ":1.8/org/ayatana/NotificationItem/x");
+            assert_eq!(crate::util::lock(&host).as_deref(), Some("host-1"));
+
+            let emitter = SignalEmitter::new(&server, "/StatusNotifierWatcher").unwrap();
+            OtherWatcher::status_notifier_item_registered(&emitter, ":1.9/StatusNotifierItem")
+                .await
+                .unwrap();
+            assert_eq!(next().await, ":1.9/StatusNotifierItem");
+            follower.abort();
+        });
     }
 
     #[test]

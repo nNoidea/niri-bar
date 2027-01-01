@@ -2,6 +2,7 @@ use gio::prelude::*;
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::bar::BarWindow;
@@ -128,37 +129,85 @@ fn apply_config_reload(
     sched();
 }
 
-pub fn setup_file_watcher(ctx: ReconcileCtx, schedule_reconcile: Rc<dyn Fn()>) -> Option<gio::FileMonitor> {
-    let config_dir = crate::config::get_config_dir();
-    let watch_path = fs::canonicalize(&config_dir).unwrap_or(config_dir);
-    let gfile = gio::File::for_path(&watch_path);
-    let monitor = match gfile.monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
-        Ok(m) => m,
-        Err(e) => {
-            log_warn!("hotreload", "Failed to start directory monitor on {watch_path:?}: {e}");
-            return None;
+/// Keeps the directory monitors alive; dropping it stops hot reloading.
+pub struct FileWatcher {
+    _dir: gio::FileMonitor,
+    _links: Rc<RefCell<Vec<gio::FileMonitor>>>,
+}
+
+fn monitor_dir(dir: &Path) -> Option<gio::FileMonitor> {
+    gio::File::for_path(dir)
+        .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        .map_err(|e| log_warn!("hotreload", "Failed to start directory monitor on {dir:?}: {e}"))
+        .ok()
+}
+
+/// Real paths of watched files that are symlinks out of `dir`, as dotfile managers create them.
+/// Editing such a file raises no event in `dir` itself.
+fn linked_files(dir: &Path) -> Vec<(PathBuf, &'static str)> {
+    ["config.toml", "style.css"]
+        .into_iter()
+        .filter_map(|name| {
+            let link = dir.join(name);
+            let real = fs::canonicalize(&link).ok()?;
+            (real != link).then_some((real, name))
+        })
+        .collect()
+}
+
+fn monitor_linked_files(dir: &Path, on_change: &Rc<dyn Fn(&'static str)>) -> Vec<gio::FileMonitor> {
+    linked_files(dir)
+        .into_iter()
+        .filter_map(|(real, name)| {
+            let monitor = monitor_dir(real.parent()?)?;
+            let on_change = Rc::clone(on_change);
+            monitor.connect_changed(move |_, file, other, event| {
+                let is_target = |f: &gio::File| f.path().as_deref() == Some(real.as_path());
+                if is_watched_file_event(event) && (is_target(file) || other.is_some_and(is_target)) {
+                    on_change(name);
+                }
+            });
+            Some(monitor)
+        })
+        .collect()
+}
+
+/// Call `on_change` with the file name whenever `config.toml` or `style.css` in `config_dir`
+/// changes, including through symlinks.
+fn watch_config_files(config_dir: &Path, on_change: Rc<dyn Fn(&'static str)>) -> Option<FileWatcher> {
+    let dir = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let monitor = monitor_dir(&dir)?;
+    let links = Rc::new(RefCell::new(monitor_linked_files(&dir, &on_change)));
+    log_info!("hotreload", "Live config & style hot-reloading active on {dir:?}");
+
+    let links_weak = Rc::downgrade(&links);
+    monitor.connect_changed(move |_, file, other, event| {
+        if !is_watched_file_event(event) {
+            return;
         }
-    };
+        let Some(name) = watch_target_for_event(file, other) else {
+            return;
+        };
+        // The entry may now be a symlink to another file.
+        if let Some(links) = links_weak.upgrade() {
+            let fresh = monitor_linked_files(&dir, &on_change);
+            links.replace(fresh);
+        }
+        on_change(name);
+    });
+    Some(FileWatcher {
+        _dir: monitor,
+        _links: links,
+    })
+}
 
-    log_info!(
-        "hotreload",
-        "Live config & style hot-reloading active on {watch_path:?}"
-    );
-
+pub fn setup_file_watcher(ctx: ReconcileCtx, schedule_reconcile: Rc<dyn Fn()>) -> Option<FileWatcher> {
     // Per-file debounce: a shared timer would drop one file when both are
     // saved within the same 100ms window (last event wins).
     let debounce_config: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let debounce_style: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
-    monitor.connect_changed(move |_mon, file, other, event| {
-        if !is_watched_file_event(event) {
-            return;
-        }
-
-        let target_name = match watch_target_for_event(file, other) {
-            Some(n) => n,
-            None => return,
-        };
+    let on_change = move |target_name: &'static str| {
         let is_style = target_name == "style.css";
 
         let deb = Rc::clone(if is_style { &debounce_style } else { &debounce_config });
@@ -202,14 +251,58 @@ pub fn setup_file_watcher(ctx: ReconcileCtx, schedule_reconcile: Rc<dyn Fn()>) -
             }
         });
         *deb.borrow_mut() = Some(new_src);
-    });
+    };
 
-    Some(monitor)
+    watch_config_files(&crate::config::get_config_dir(), Rc::new(on_change))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_edits_behind_symlinked_config_are_noticed() {
+        crate::util::run_gtk_test(|| {
+            let tmp = crate::util::TestTempDir::new("hotreload-symlink");
+            let (config_dir, dotfiles) = (tmp.join("niri-bar"), tmp.join("dotfiles"));
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::create_dir_all(&dotfiles).unwrap();
+            let (first, second) = (dotfiles.join("bar.toml"), dotfiles.join("bar2.toml"));
+            fs::write(&first, "a").unwrap();
+            fs::write(&second, "a").unwrap();
+            let link = config_dir.join("config.toml");
+            std::os::unix::fs::symlink(&first, &link).unwrap();
+
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let seen_cb = Rc::clone(&seen);
+            let _watcher =
+                watch_config_files(&config_dir, Rc::new(move |name| seen_cb.borrow_mut().push(name))).unwrap();
+            let wait_for_change = |what: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while seen.borrow().is_empty() {
+                    assert!(std::time::Instant::now() < deadline, "{what} was not noticed");
+                    glib::MainContext::default().iteration(false);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(seen.borrow().iter().all(|n| *n == "config.toml"));
+            };
+
+            fs::write(&first, "b").unwrap();
+            wait_for_change("editing the linked file");
+
+            // Pointing the link elsewhere must move the watch along with it.
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&second, &link).unwrap();
+            let settle = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while std::time::Instant::now() < settle {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            seen.borrow_mut().clear();
+            fs::write(&second, "b").unwrap();
+            wait_for_change("editing the new link target");
+        });
+    }
 
     #[test]
     fn test_watch_target_for_filenames() {

@@ -96,7 +96,7 @@ pub fn spawn_dbus_trigger(
                 return;
             }
         };
-        let mut stream = match zbus::MessageStream::for_match_rule(rule, &conn, None).await {
+        let mut stream = match match_stream(rule, &conn, SUBSCRIBE_TIMEOUT).await {
             Ok(s) => s,
             Err(e) => {
                 log_debug!(
@@ -117,6 +117,21 @@ pub fn spawn_dbus_trigger(
             core.notify();
         }
     })
+}
+
+pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Subscribe to `rule`, giving up after `limit` so a stuck bus cannot hang the caller forever.
+pub async fn match_stream(
+    rule: zbus::MatchRule<'_>,
+    conn: &zbus::Connection,
+    limit: Duration,
+) -> Result<zbus::MessageStream, String> {
+    match tokio::time::timeout(limit, zbus::MessageStream::for_match_rule(rule, conn, None)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timed out".to_string()),
+    }
 }
 
 /// Shared systemd-logind `PrepareForSleep(bool)` broadcast subscription.
@@ -150,7 +165,7 @@ pub fn subscribe_prepare_for_sleep() -> tokio::sync::broadcast::Receiver<bool> {
                             return;
                         }
                     };
-                    let mut stream = match zbus::MessageStream::for_match_rule(rule, &conn, None).await {
+                    let mut stream = match match_stream(rule, &conn, SUBSCRIBE_TIMEOUT).await {
                         Ok(s) => s,
                         Err(e) => {
                             log_debug!("dbus", "PrepareForSleep subscription failed: {e}");
@@ -251,6 +266,26 @@ pub(crate) fn dbus_variant_i32(val: &zbus::Variant<'_>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_subscribing_on_a_silent_bus_times_out() {
+        crate::runtime::handle().block_on(async {
+            let (client_stream, _silent_server) = tokio::net::UnixStream::pair().unwrap();
+            let conn = zbus::connection::Builder::authenticated_socket(
+                crate::modules::tray::test_socket::TestUnixSocket::new(client_stream),
+                "0123456789abcdef0123456789abcdef",
+            )
+            .build()
+            .await
+            .unwrap();
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .build()
+                .unwrap();
+            let result = match_stream(rule, &conn, Duration::from_millis(30)).await;
+            assert_eq!(result.err().as_deref(), Some("timed out"));
+        });
+    }
 
     #[test]
     fn test_is_dbus_conn_alive_detects_closed_connection() {

@@ -64,3 +64,20 @@ jobs:
             echo "Creating new dependency issue..."
             gh issue create --title "$TITLE" --label dependencies --body-file /tmp/dep-report.md
           fi
+
+  audit:
+    name: audit
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Fails on a known vulnerability in Cargo.lock; unmaintained crates only warn.
+      - name: Scan locked dependencies for known vulnerabilities
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit

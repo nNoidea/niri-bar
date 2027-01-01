@@ -6,6 +6,21 @@ Sections use two categories (omitting whichever has no entries, and omitting int
 - **New**: new features and noticeable user-facing improvements (such as lower memory usage or faster performance).
 - **Maintenance**: bug fixes, dependency updates, and internal hardening.
 
+## 0.6.4
+
+### New
+- Smoother UI: app icon lookups for the taskbar and drag previews no longer block the interface.
+- Tray items now show up when another program already provides the tray service, by registering with it as a host.
+- Config hot-reload now notices edits behind symlinked `config.toml` and `style.css` files (such as dotfile setups), including re-pointed links.
+
+### Maintenance
+- Updated `zbus` (6.12.0) and `serde_json` (1.0.158) to fix 6 published security advisories. Building from source now requires Rust 1.93, which the GTK dependencies already needed.
+- Fixed tray items getting lost during startup or bursts of registrations, and right-click triggering an app's middle-click action instead of opening its menu.
+- Fixed volume changes resetting the left/right balance, and set the level before unmuting. Unbalanced outputs now show their loudest channel, and the volume hides when the sound server stays away.
+- Fixed brightness jumping back while scrolling, and kept brightness and Bluetooth hidden until their first real reading.
+- Fixed monitor scale and position changes not being picked up while running, and clock formats such as `%-S` and `%.3f` not updating every second.
+- Hardened D-Bus subscriptions against an unresponsive bus, stopped Bluetooth toggle commands that time out, rotated the log file while running, kept window and tray titles out of the log, and made unknown command-line options exit with an error.
+
 ## 0.6.3
 
 ### Maintenance

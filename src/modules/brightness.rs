@@ -37,10 +37,13 @@ pub struct BrightnessModule {
 
 impl BrightnessModule {
     pub fn new(config: BrightnessConfig) -> Self {
-        // `None` means no backlight device (e.g. desktop): keep sentinel
-        // u32::MAX so the UI never fabricates `100%`.
-        let b = Self::read_system_brightness().unwrap_or(u32::MAX);
-        let current_brightness = Arc::new(AtomicU32::new(b));
+        Self::new_with_worker(config, true)
+    }
+
+    fn new_with_worker(config: BrightnessConfig, spawn_worker: bool) -> Self {
+        // u32::MAX means "no reading" (not read yet, or no backlight device):
+        // the module stays hidden and the UI never fabricates `100%`.
+        let current_brightness = Arc::new(AtomicU32::new(u32::MAX));
         let pending_target = Arc::new(AtomicU32::new(u32::MAX));
         let (cmd_tx, cmd_rx) = async_channel::bounded::<()>(1);
 
@@ -50,41 +53,53 @@ impl BrightnessModule {
         let core = ModuleCore::new();
         let core_worker = core.clone();
 
-        crate::runtime::spawn(async move {
-            let mut logged_no_device = false;
-            loop {
-                if core_worker.is_stopped() {
-                    break;
-                }
-                let poll_dur = brightness_poll_interval(cur_b.load(Ordering::Relaxed) != u32::MAX);
-                tokio::select! {
-                    biased;
-                    () = core_worker.wait_stopped() => break,
-                    recv = cmd_rx.recv() => {
-                        if recv.is_err() {
-                            break;
+        if spawn_worker {
+            crate::runtime::spawn(async move {
+                let mut logged_no_device = false;
+                let mut first_pass = true;
+                loop {
+                    if core_worker.is_stopped() {
+                        break;
+                    }
+                    let poll_dur = if first_pass {
+                        Duration::ZERO
+                    } else {
+                        brightness_poll_interval(cur_b.load(Ordering::Relaxed) != u32::MAX)
+                    };
+                    first_pass = false;
+                    tokio::select! {
+                        biased;
+                        () = core_worker.wait_stopped() => break,
+                        recv = cmd_rx.recv() => {
+                            if recv.is_err() {
+                                break;
+                            }
+                            let target = pending_worker.swap(u32::MAX, Ordering::AcqRel);
+                            if target != u32::MAX {
+                                BrightnessModule::apply_set_brightness_dbus(target).await;
+                            }
                         }
-                        let target = pending_worker.swap(u32::MAX, Ordering::AcqRel);
-                        if target != u32::MAX {
-                            BrightnessModule::apply_set_brightness_dbus(target).await;
+                        () = tokio::time::sleep(poll_dur) => {
+                            let shown_before = cur_b.load(Ordering::Relaxed);
+                            let reading = crate::runtime::spawn_blocking(BrightnessModule::read_system_brightness)
+                                .await
+                                .ok()
+                                .flatten();
+                            if BrightnessModule::reading_is_stale(shown_before, &cur_b, &pending_worker) {
+                                continue;
+                            }
+                            BrightnessModule::apply_brightness_reading(
+                                &cur_b,
+                                reading,
+                                &cfg,
+                                &core_worker,
+                                &mut logged_no_device,
+                            );
                         }
                     }
-                    () = tokio::time::sleep(poll_dur) => {
-                        let reading = crate::runtime::spawn_blocking(BrightnessModule::read_system_brightness)
-                            .await
-                            .ok()
-                            .flatten();
-                        BrightnessModule::apply_brightness_reading(
-                            &cur_b,
-                            reading,
-                            &cfg,
-                            &core_worker,
-                            &mut logged_no_device,
-                        );
-                    }
                 }
-            }
-        });
+            });
+        }
 
         Self {
             config,
@@ -110,6 +125,12 @@ impl BrightnessModule {
             },
             cmd_rx,
         )
+    }
+
+    /// Whether the user scrolled while a poll was reading sysfs: that reading predates
+    /// the scroll, and showing it would make the value jump back for one poll.
+    fn reading_is_stale(shown_before: u32, cur_b: &AtomicU32, pending_target: &AtomicU32) -> bool {
+        pending_target.load(Ordering::Acquire) != u32::MAX || cur_b.load(Ordering::Relaxed) != shown_before
     }
 
     pub(crate) fn apply_brightness_reading(
@@ -327,6 +348,15 @@ mod tests {
     }
 
     #[test]
+    fn test_brightness_initial_state_before_fetch_is_hidden() {
+        let m = BrightnessModule::new_with_worker(BrightnessConfig::default(), false);
+        assert!(
+            m.current_state(Orientation::Vertical).text.is_none(),
+            "Brightness module must stay hidden until first reading arrives"
+        );
+    }
+
+    #[test]
     fn test_brightness_clickability() {
         let unclickable = BrightnessModule::new(BrightnessConfig::default());
         assert!(!unclickable.is_clickable());
@@ -392,6 +422,22 @@ mod tests {
         // Repeated None must not re-broadcast unnecessarily.
         BrightnessModule::apply_brightness_reading(&cur, None, &cfg, &core, &mut logged);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_reading_taken_before_a_scroll_is_stale() {
+        let (module, _cmd_rx) = BrightnessModule::new_for_test(BrightnessConfig::default(), 50);
+        let stale =
+            |before| BrightnessModule::reading_is_stale(before, &module.current_brightness, &module.pending_target);
+        assert!(!stale(50), "nothing happened during the read");
+
+        module.handle_scroll(ScrollDirection::Up);
+        assert!(stale(50), "the scroll changed the shown value during the read");
+        let shown = module.current_brightness.load(Ordering::Relaxed);
+        assert!(stale(shown), "a requested level has not been written yet");
+
+        module.pending_target.store(u32::MAX, Ordering::Release);
+        assert!(!stale(shown), "once written, polling applies again");
     }
 
     #[test]

@@ -51,9 +51,11 @@ fn sni_activate_plan(kind: ActivateKind) -> ActivateCallPlan {
             fallback_u32_zero: true,
         },
         ActivateKind::ContextMenu => ActivateCallPlan {
+            // Never `SecondaryActivate`: that is the middle-click action, and a slow
+            // `ContextMenu` reply would trigger it on right-click.
             primary_method: "ContextMenu",
-            fallback_iface: "org.kde.StatusNotifierItem",
-            fallback_method: "SecondaryActivate",
+            fallback_iface: "org.freedesktop.StatusNotifierItem",
+            fallback_method: "ContextMenu",
             fallback_u32_zero: false,
         },
     }
@@ -575,10 +577,9 @@ pub(super) async fn process_and_track_item(
 
     log_info!(
         "tray",
-        "Discovered tray item: {} -> ID: '{}', Title: {:?}, Icon: {:?}, Menu: {:?}",
+        "Discovered tray item: {} -> ID: '{}', Icon: {:?}, Menu: {:?}",
         key,
         item.id,
-        item.title,
         item.icon_name,
         item.menu_path
     );
@@ -744,8 +745,11 @@ mod tests {
 
         let menu = sni_activate_plan(ActivateKind::ContextMenu);
         assert_eq!(menu.primary_method, "ContextMenu");
-        assert_eq!(menu.fallback_iface, "org.kde.StatusNotifierItem");
-        assert_eq!(menu.fallback_method, "SecondaryActivate");
+        assert_eq!(menu.fallback_iface, "org.freedesktop.StatusNotifierItem");
+        assert_eq!(
+            menu.fallback_method, "ContextMenu",
+            "a right-click must never become a middle-click"
+        );
         assert!(!menu.fallback_u32_zero);
     }
 

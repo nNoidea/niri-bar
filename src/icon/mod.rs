@@ -3,15 +3,18 @@ mod desktop;
 mod exe;
 mod pixbuf;
 
-pub use desktop::{find_app_icon, preload_desktop_entries_async};
-pub use exe::{load_pixbuf_from_exe_path, load_pixbuf_from_pid, warm_window_icons_off_thread};
-pub use pixbuf::{normalize_pixbuf_to_size, pixmap_to_pixbuf, RawIconPixmap};
+pub use desktop::preload_desktop_entries_async;
+pub use exe::warm_window_icons_off_thread;
+pub use pixbuf::RawIconPixmap;
 
-use exe::app_id_exe_cache;
+use desktop::find_app_icon;
+use exe::{app_id_exe_cache, load_pixbuf_from_exe_path, load_pixbuf_from_pid};
 use gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
 use gtk::Image;
-use pixbuf::load_normalized_file_pixbuf_cached;
+use pixbuf::{load_normalized_file_pixbuf_cached, normalize_pixbuf_to_size, pixmap_to_pixbuf};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Sanitize a D-Bus/tray icon name: reject absolute paths from untrusted
@@ -60,8 +63,6 @@ pub enum IconRequest<'a> {
         theme_path: Option<&'a str>,
         id: &'a str,
     },
-    /// Simple app or icon name / path
-    Named(&'a str),
 }
 
 fn resolve_via_desktop_and_xdg<T>(
@@ -116,25 +117,32 @@ fn valid_theme_dir(raw: &str) -> Option<&Path> {
     (p.is_absolute() && p.is_dir()).then_some(p)
 }
 
-/// Single Source of Truth (SSOT) for resolving any icon request (Taskbar Window, Tray item, or Named asset)
+/// Pixels a tray item delivered over D-Bus, normalized to `size`.
+fn inline_pixmap(req: &IconRequest, size: i32) -> Option<Pixbuf> {
+    match req {
+        IconRequest::Tray {
+            pixmap: Some(pixmaps), ..
+        } => pixmap_to_pixbuf(pixmaps).map(|pb| normalize_pixbuf_to_size(pb, size)),
+        _ => None,
+    }
+}
+
+/// Single Source of Truth (SSOT) for resolving any icon request (taskbar window or tray item)
 /// to a normalized square `Pixbuf` without spawning `GtkIconTheme` or `libglycin`.
-pub fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf> {
+///
+/// Blocking disk I/O: private so that widgets can only reach it through [`update_image`],
+/// which runs it off the GTK thread.
+fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf> {
     let size = pixbuf::clamp_icon_size(target_size, 32);
 
     // 1. Direct ARGB32 pixmap stream from D-Bus StatusNotifierItem
-    if let IconRequest::Tray {
-        pixmap: Some(pixmaps), ..
-    } = req
-    {
-        if let Some(pb) = pixmap_to_pixbuf(pixmaps) {
-            return Some(normalize_pixbuf_to_size(pb, size));
-        }
+    if let Some(pb) = inline_pixmap(req, size) {
+        return Some(pb);
     }
 
     // 2. Direct absolute file path check (uniformly rejects `..` and `\0`)
     let direct_path = match req {
         IconRequest::Window { app_id, .. } => valid_direct_path(app_id),
-        IconRequest::Named(name) => valid_direct_path(name),
         IconRequest::Tray { name: Some(n), .. } => valid_direct_path(n),
         _ => None,
     };
@@ -149,7 +157,6 @@ pub fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf
     // 3. Extract resolution parameters
     let (primary_key, fallback_key, pid, theme_path) = match req {
         IconRequest::Window { app_id, pid } => (sanitize_icon_name(app_id), None, *pid, None),
-        IconRequest::Named(name) => (sanitize_icon_name(name), None, None, None),
         IconRequest::Tray {
             name, theme_path, id, ..
         } => {
@@ -213,24 +220,160 @@ pub fn resolve_icon_pixbuf(req: &IconRequest, target_size: i32) -> Option<Pixbuf
     None
 }
 
-/// Apply a normalized `Pixbuf` texture to a `gtk::Image` widget at `logical_size`.
-pub fn apply_pixbuf_to_image(img: &Image, pixbuf: &Pixbuf, logical_size: i32) {
-    let texture = gdk::Texture::for_pixbuf(pixbuf);
-    img.set_paintable(Some(&texture));
-    img.set_pixel_size(logical_size);
+/// Owned, disk-backed part of an [`IconRequest`], movable to the blocking thread.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum OwnedIconRequest {
+    Window {
+        app_id: String,
+        pid: Option<u32>,
+    },
+    Tray {
+        name: Option<String>,
+        theme_path: Option<String>,
+        id: String,
+    },
 }
 
-/// Update an existing `gtk::Image` widget for any `IconRequest` with proper HiDPI scaling
-/// and generic fallback handling.
-pub fn update_image(img: &Image, req: &IconRequest, logical_size: i32, scale_factor: i32) {
+impl OwnedIconRequest {
+    fn new(req: &IconRequest) -> Self {
+        match *req {
+            IconRequest::Window { app_id, pid } => Self::Window {
+                app_id: app_id.to_string(),
+                pid,
+            },
+            IconRequest::Tray {
+                name, theme_path, id, ..
+            } => Self::Tray {
+                name: name.map(str::to_string),
+                theme_path: theme_path.map(str::to_string),
+                id: id.to_string(),
+            },
+        }
+    }
+
+    fn borrowed(&self) -> IconRequest<'_> {
+        match self {
+            Self::Window { app_id, pid } => IconRequest::Window { app_id, pid: *pid },
+            Self::Tray { name, theme_path, id } => IconRequest::Tray {
+                name: name.as_deref(),
+                pixmap: None,
+                theme_path: theme_path.as_deref(),
+                id,
+            },
+        }
+    }
+}
+
+/// Decoded pixels that can cross threads (`Pixbuf` cannot).
+struct IconPixels {
+    bytes: glib::Bytes,
+    width: i32,
+    height: i32,
+    stride: usize,
+    has_alpha: bool,
+}
+
+impl IconPixels {
+    fn new(pb: &Pixbuf) -> Self {
+        Self {
+            bytes: pb.read_pixel_bytes(),
+            width: pb.width(),
+            height: pb.height(),
+            stride: pb.rowstride() as usize,
+            has_alpha: pb.has_alpha(),
+        }
+    }
+
+    fn into_texture(self) -> gdk::Texture {
+        let format = if self.has_alpha {
+            gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gdk::MemoryFormat::R8g8b8
+        };
+        gdk::MemoryTexture::new(self.width, self.height, format, &self.bytes, self.stride).upcast()
+    }
+}
+
+const MAX_SHOWN_TEXTURES: usize = 128;
+
+thread_local! {
+    /// Last texture shown per request, so a rebuilt button paints at once
+    /// instead of blinking while its icon is re-resolved.
+    static SHOWN: RefCell<HashMap<(OwnedIconRequest, i32), gdk::Texture>> = RefCell::new(HashMap::new());
+    /// Newest in-flight request per image (keyed by address); older results are dropped.
+    static PENDING: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
+    static NEXT_TOKEN: Cell<u64> = const { Cell::new(0) };
+}
+
+fn image_key(img: &Image) -> usize {
+    img.as_ptr() as usize
+}
+
+/// Update a `gtk::Image` for any `IconRequest` with HiDPI scaling and generic fallback.
+///
+/// Lookups touch `.desktop` files, icon themes, `/proc` and `.asar` archives, so they run on
+/// the blocking thread; the image keeps its current content until the result arrives.
+fn update_image(img: &Image, req: &IconRequest, logical_size: i32, scale_factor: i32) {
     let size = if logical_size <= 0 { 32 } else { logical_size };
-    let scale = scale_factor.max(1);
-    let target_size = size.saturating_mul(scale).min(512);
+    let target_size = size.saturating_mul(scale_factor.max(1)).min(512);
+    img.set_pixel_size(size);
 
-    let pb = resolve_icon_pixbuf(req, target_size).or_else(|| pixbuf::fallback_executable_pixbuf(target_size));
+    // Pixels delivered over D-Bus need no I/O.
+    if let Some(pb) = inline_pixmap(req, target_size) {
+        PENDING.with_borrow_mut(|p| p.remove(&image_key(img)));
+        img.set_paintable(Some(&IconPixels::new(&pb).into_texture()));
+        return;
+    }
 
-    if let Some(ref square) = pb {
-        apply_pixbuf_to_image(img, square, size);
+    let key = (OwnedIconRequest::new(req), target_size);
+    if let Some(texture) = SHOWN.with_borrow(|shown| shown.get(&key).cloned()) {
+        img.set_paintable(Some(&texture));
+    }
+
+    let token = NEXT_TOKEN.get();
+    NEXT_TOKEN.set(token + 1);
+    let addr = image_key(img);
+    PENDING.with_borrow_mut(|p| p.insert(addr, token));
+
+    let owned = key.0.clone();
+    let job = crate::runtime::spawn_blocking(move || {
+        resolve_icon_pixbuf(&owned.borrowed(), target_size)
+            .or_else(|| pixbuf::fallback_executable_pixbuf(target_size))
+            .map(|pb| IconPixels::new(&pb))
+    });
+    let img = img.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        let pixels = job.await.ok().flatten();
+        let is_newest = PENDING.with_borrow_mut(|p| {
+            let newest = p.get(&addr) == Some(&token);
+            if newest {
+                p.remove(&addr);
+            }
+            newest
+        });
+        let (true, Some(pixels), Some(img)) = (is_newest, pixels, img.upgrade()) else {
+            return;
+        };
+        let texture = pixels.into_texture();
+        SHOWN.with_borrow_mut(|shown| {
+            if shown.len() >= MAX_SHOWN_TEXTURES {
+                shown.clear();
+            }
+            shown.insert(key, texture.clone());
+        });
+        img.set_paintable(Some(&texture));
+    });
+}
+
+/// Run the main loop until `img` has no icon lookup in flight.
+#[cfg(test)]
+pub(crate) fn settle_icon(img: &Image) {
+    let ctx = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while PENDING.with_borrow(|p| p.contains_key(&image_key(img))) {
+        assert!(std::time::Instant::now() < deadline, "icon lookup did not finish");
+        ctx.iteration(false);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -252,12 +395,6 @@ pub fn create_app_image_with_pid(app_id: &str, pid: Option<u32>, logical_size: i
 /// Update an existing `gtk::Image` widget for an application with optional process `pid` fallback.
 pub fn update_app_image_with_pid(img: &Image, app_id: &str, pid: Option<u32>, logical_size: i32, scale_factor: i32) {
     update_image(img, &IconRequest::Window { app_id, pid }, logical_size, scale_factor);
-}
-
-/// Load a normalized square pixbuf directly at a target size from desktop entries, theme, or path.
-pub fn load_pixbuf_at_size(icon_key: &str, target_size: i32) -> Option<Pixbuf> {
-    let size = pixbuf::clamp_icon_size(target_size, 32);
-    resolve_icon_pixbuf(&IconRequest::Named(icon_key), size).or_else(|| pixbuf::fallback_executable_pixbuf(size))
 }
 
 /// Update an existing `gtk::Image` widget for a StatusNotifierItem tray item.
@@ -379,8 +516,38 @@ mod tests {
             let png = dir.join("app.png");
             write_test_png(&png, 64, 64);
             let img = create_app_image(png.to_str().unwrap(), 32, 2);
+            settle_icon(&img);
             assert_eq!(img.storage_type(), gtk::ImageType::Paintable);
             assert_eq!(img.pixel_size(), 32);
+        });
+    }
+
+    #[test]
+    fn test_icon_lookup_never_runs_on_gtk_thread_and_newest_request_wins() {
+        crate::util::run_gtk_test(|| {
+            let dir = TestTempDir::new("async_icon");
+            let (first, second) = (dir.join("first.png"), dir.join("second.png"));
+            write_test_png(&first, 64, 64);
+            write_test_png(&second, 64, 64);
+
+            // Nothing is drawn synchronously: the lookup happens elsewhere.
+            let img = create_app_image(first.to_str().unwrap(), 20, 1);
+            assert!(img.paintable().is_none(), "icon lookup must not block the GTK thread");
+            assert_eq!(img.pixel_size(), 20, "layout size must be reserved while loading");
+
+            // A later request (2x, so 40px) supersedes the one still in flight.
+            update_app_image_with_pid(&img, second.to_str().unwrap(), None, 20, 2);
+            settle_icon(&img);
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            assert_eq!(img.paintable().unwrap().intrinsic_width(), 40);
+
+            // A rebuilt button paints the known icon immediately.
+            let rebuilt = create_app_image(second.to_str().unwrap(), 20, 2);
+            assert!(rebuilt.paintable().is_some(), "known icons must not blink");
+            settle_icon(&rebuilt);
         });
     }
 
@@ -417,6 +584,7 @@ mod tests {
                 1,
             );
 
+            settle_icon(&img);
             assert_eq!(
                 img.storage_type(),
                 gtk::ImageType::Paintable,
@@ -461,7 +629,10 @@ mod tests {
         .unwrap();
 
         // 1. Direct path request
-        let req_direct = IconRequest::Named(svg_path.to_str().unwrap());
+        let req_direct = IconRequest::Window {
+            app_id: svg_path.to_str().unwrap(),
+            pid: None,
+        };
         let pb_direct = resolve_icon_pixbuf(&req_direct, 32);
         assert!(pb_direct.is_some(), "SSOT should resolve direct file path");
 
@@ -539,6 +710,13 @@ mod tests {
             24
         )
         .is_none());
-        assert!(resolve_icon_pixbuf(&IconRequest::Named(&traversal), 24).is_none());
+        assert!(resolve_icon_pixbuf(
+            &IconRequest::Window {
+                app_id: &traversal,
+                pid: None
+            },
+            24
+        )
+        .is_none());
     }
 }

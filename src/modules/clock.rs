@@ -38,13 +38,17 @@ pub fn duration_until_next_tick(subsec_nanos: u32, second: u32, per_second: bool
     Duration::from_millis(secs_until * 1000 - ms_into_sec + 5)
 }
 
-/// Specifiers whose value can change within a minute and therefore require
-/// per-second ticks instead of minute-aligned wakeups.
-/// `%c` / `%+` are included: they render the full locale datetime including seconds.
+/// Whether either format shows something that changes within a minute, and so needs per-second
+/// ticks instead of minute-aligned wakeups. Compares two rendered times rather than searching for
+/// specifiers, so every spelling (`%-S`, `%.3f`, `%c`) is covered.
 pub fn needs_per_second_tick(fmt_vert: &str, fmt_horiz: &str) -> bool {
-    ["%S", "%s", "%T", "%r", "%X", "%c", "%+", "%N", "%f"]
+    let at = |secs, nanos| chrono::DateTime::from_timestamp(secs, nanos).map(|t| t.with_timezone(&Local));
+    let (Some(early), Some(late)) = (at(1_700_000_050, 111_111_111), at(1_700_000_083, 987_654_321)) else {
+        return true;
+    };
+    [fmt_vert, fmt_horiz]
         .iter()
-        .any(|pat| fmt_vert.contains(pat) || fmt_horiz.contains(pat))
+        .any(|fmt| format_time_safe(early, fmt, "") != format_time_safe(late, fmt, ""))
 }
 
 impl Drop for ClockModule {
@@ -197,6 +201,13 @@ mod tests {
         assert!(needs_per_second_tick("%c", "%H:%M"));
         assert!(needs_per_second_tick("%H:%M", "%+"));
         assert!(needs_per_second_tick("%r", "%X"));
+        for fmt in ["%-S", "%_S", "%.3f", "%3f", "%f", "%s"] {
+            assert!(needs_per_second_tick(fmt, "%H:%M"), "{fmt} changes within a minute");
+        }
+        assert!(
+            !needs_per_second_tick("%%S", "%H:%M"),
+            "an escaped percent is literal text"
+        );
     }
 
     #[test]

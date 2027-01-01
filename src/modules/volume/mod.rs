@@ -133,6 +133,7 @@ impl VolumeModule {
                     if core_worker.is_stopped() {
                         break;
                     }
+                    Self::hide_after_server_loss(fail_streak, &st_worker, &core_worker);
                     let backoff = poll_backoff(Duration::from_millis(250), fail_streak, Duration::from_secs(5));
                     if core_worker.wait_timeout_async(backoff).await {
                         break;
@@ -148,6 +149,20 @@ impl VolumeModule {
             #[cfg(test)]
             cmd_rx,
             core,
+        }
+    }
+
+    /// Hide the last known level once the server has stayed away for a few attempts.
+    /// A quick server restart reconnects before that, so the module does not blink.
+    fn hide_after_server_loss(fail_streak: u32, state: &Mutex<Option<VolumeState>>, core: &ModuleCore) {
+        const FAILED_ATTEMPTS: u32 = 3;
+        if fail_streak < FAILED_ATTEMPTS {
+            return;
+        }
+        let was_shown = crate::util::lock(state).take().is_some();
+        if was_shown {
+            log_debug!("volume", "PulseAudio is still unavailable; hiding the volume");
+            core.broadcast(|_| ModuleState::default());
         }
     }
 
@@ -579,6 +594,29 @@ mod tests {
     }
 
     #[test]
+    fn test_volume_is_hidden_once_the_server_stays_away() {
+        let module = VolumeModule::new_with_worker(VolumeConfig::default(), false);
+        *crate::util::lock(&module.state) = Some(VolumeState {
+            volume: 40,
+            is_muted: false,
+            sink: SinkInfo::speaker(),
+        });
+        let rx = module.core.subscribe(Orientation::Vertical);
+
+        VolumeModule::hide_after_server_loss(2, &module.state, &module.core);
+        assert!(rx.try_recv().is_err(), "a quick restart must not blink");
+        assert!(crate::util::lock(&module.state).is_some());
+
+        VolumeModule::hide_after_server_loss(3, &module.state, &module.core);
+        let shown = rx.try_recv().expect("the stale level must be taken down");
+        assert!(shown.text.is_none());
+        assert!(module.current_state(Orientation::Vertical).text.is_none());
+
+        VolumeModule::hide_after_server_loss(4, &module.state, &module.core);
+        assert!(rx.try_recv().is_err(), "nothing left to hide");
+    }
+
+    #[test]
     fn test_volume_format_and_levels() {
         let config = VolumeConfig::default();
         let speaker = SinkInfo::speaker();
@@ -790,6 +828,9 @@ mod tests {
         );
     }
 
+    /// `sink_vol_pct` that makes the mock server hang up on `SetSinkVolume`.
+    const REJECT_SET_VOLUME: u32 = u32::MAX;
+
     async fn run_mock_pulse_server(
         mut server_sock: tokio::net::UnixStream,
         sink_vol_pct: u32,
@@ -842,6 +883,7 @@ mod tests {
                     }
                     protocol::write_ack_message(&mut out, seq).expect("ack");
                 }
+                protocol::Command::SetSinkVolume(_) if sink_vol_pct == REJECT_SET_VOLUME => break,
                 protocol::Command::Subscribe(_)
                 | protocol::Command::SetSinkVolume(_)
                 | protocol::Command::SetDefaultSink(_) => {
@@ -869,6 +911,30 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn test_volume_is_set_before_unmuting() {
+        crate::runtime::handle().block_on(async move {
+            let (client_sock, server_sock) = tokio::net::UnixStream::pair().unwrap();
+            // The server hangs up on SetSinkVolume, so an earlier unmute is the only one it can see.
+            let unmuted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server = crate::runtime::spawn(run_mock_pulse_server(
+                server_sock,
+                REJECT_SET_VOLUME,
+                true,
+                Some(Arc::clone(&unmuted)),
+            ));
+            let mut session = PulseSession::connect(client_sock).await.unwrap();
+            let result = session.handle_action(PulseAction::SetVolumeAndUnmute(20)).await;
+            assert!(result.is_err());
+            assert!(
+                !unmuted.load(std::sync::atomic::Ordering::SeqCst),
+                "unmuting before the new level is set plays the old level"
+            );
+            drop(session);
+            server.await.unwrap();
+        });
     }
 
     #[test]

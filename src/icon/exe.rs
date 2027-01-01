@@ -308,8 +308,9 @@ where
 }
 
 /// Pre-warm executable icon caches for a slice of Niri windows on the background
-/// Tokio worker before nudging the GTK main thread. Returns `true` if any new
-/// executable icon was resolved.
+/// Tokio worker. Runs alongside the GTK redraw, not before it; it also fills the
+/// app-id to executable cache that tray lookups without a pid rely on. Returns
+/// `true` if any new executable icon was resolved.
 pub fn warm_window_icons_off_thread(windows: &[crate::niri::model::WindowInfo]) -> bool {
     warm_window_icons_with_xdg(windows, &mut resolve_pid_exe_path, &mut has_xdg_icon_for_app_id)
 }

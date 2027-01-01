@@ -147,6 +147,34 @@ class ArchitectureCheckTest(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_forbids_signal_subscriptions_without_timeout(self) -> None:
+        source = "async fn f() { zbus::MessageStream::for_match_rule(rule, &conn, None).await; }\n"
+        tmp, ctx = make_temp_repo(
+            {"ARCHITECTURE.md": "bad.rs dbus.rs\n", "src/bad.rs": source, "src/dbus.rs": source}
+        )
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("src/bad.rs: MessageStream::for_match_rule has no timeout", violations[0])
+        finally:
+            tmp.cleanup()
+
+    def test_forbids_titles_in_log_macros(self) -> None:
+        source = (
+            "fn bad() { log_info!(\n    \"tray\",\n    \"Found {:?}\",\n    item.title\n); }\n"
+        )
+        ok = (
+            'fn good() { log_info!("tray", "Found {}", item.id); let t = item.title; }\n'
+            'fn also_good() { log_warn!("tray", "No title set"); }\n'
+        )
+        tmp, ctx = make_temp_repo({"ARCHITECTURE.md": "bad.rs ok.rs\n", "src/bad.rs": source, "src/ok.rs": ok})
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("src/bad.rs: titles must never be passed", violations[0])
+        finally:
+            tmp.cleanup()
+
     def test_scans_production_code_after_test_only_items(self) -> None:
         source = (
             "#[cfg(test)]\n"
@@ -181,8 +209,9 @@ class ArchitectureCheckTest(unittest.TestCase):
 class RepoIntegrityCheckTest(unittest.TestCase):
     def test_catches_gtk3_regression_and_missing_guard_step(self) -> None:
         tmp, ctx = make_temp_repo({
-            "niri-bar.spec": "BuildRequires: pkgconfig(gtk3)\n",
-            "niri-bar-dev.spec": "BuildRequires: pkgconfig(gtk4)\nBuildRequires: pkgconfig(gtk4-layer-shell-0)\nRequires:       gtk4\nRequires:       gtk4-layer-shell\nRecommends: pipewire-pulseaudio\n",
+            "Cargo.toml": '[package]\nrust-version = "1.93"\n',
+            "niri-bar.spec": "BuildRequires:  rust >= 1.89\nBuildRequires: pkgconfig(gtk3)\n",
+            "niri-bar-dev.spec": "BuildRequires:  rust >= 1.93\nBuildRequires: pkgconfig(gtk4)\nBuildRequires: pkgconfig(gtk4-layer-shell-0)\nRequires:       gtk4\nRequires:       gtk4-layer-shell\nRecommends: pipewire-pulseaudio\n",
             "scripts/boxtest.sh": 'IMAGE="${IMAGE:-ubuntu:24.04}"\napt install libgtk-3-dev\n',
             "README.md": "Requires gtk3\n",
             ".github/workflows/dev.yml": "runs-on: ubuntu-latest\n",
@@ -197,6 +226,9 @@ class RepoIntegrityCheckTest(unittest.TestCase):
             self.assertIn("README.md must not reference gtk3", joined)
             self.assertIn("dev.yml must not use runs-on: ubuntu-latest", joined)
             self.assertIn("scripts/checks/run.py", joined)
+            self.assertIn("dev.yml must run the script tests", joined)
+            self.assertIn("niri-bar.spec must build-require rust >= 1.93", joined)
+            self.assertNotIn("niri-bar-dev.spec must build-require rust", joined)
         finally:
             tmp.cleanup()
 

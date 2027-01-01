@@ -33,6 +33,8 @@ SYSTEM_DBUS_RE = re.compile(r"\bzbus::Connection::system\s*\(")
 TOKIO_RUNTIME_RE = re.compile(
     r"\btokio::runtime::(?:Builder::new_(?:current_thread|multi_thread)|Runtime::new)\s*\("
 )
+UNBOUNDED_SUBSCRIBE_RE = re.compile(r"\bMessageStream\s*::\s*for_match_rule\b")
+LOG_TITLE_RE = re.compile(r"\blog_(?:info|warn|error|debug)!\s*\((?:(?!\);).)*?\btitle\b", re.DOTALL)
 IGNORE_TEST_RE = re.compile(r"#\[ignore(?:\s*\([^\)]*\))?\]")
 INCLUDE_CONFIG_RE = re.compile(r'include_str!\s*\(\s*"(?:\.\./)*\.config')
 
@@ -74,6 +76,12 @@ def run(ctx: RepoContext) -> list[str]:
                 f"[architecture] {rel}: raw logger::emit() is forbidden outside src/logger.rs; use log_*! macros"
             )
 
+        # Window and tray titles are private user content
+        if LOG_TITLE_RE.search(prod_code):
+            violations.append(
+                f"[architecture] {rel}: titles must never be passed to log_*! macros (private user content)"
+            )
+
         # No panicking eprint!/eprintln! in logger.rs (broken stderr would abort inside panic hook)
         if rel == "src/logger.rs" and LOGGER_EPRINT_RE.search(prod_code):
             violations.append(
@@ -84,6 +92,12 @@ def run(ctx: RepoContext) -> list[str]:
         if rel != "src/dbus.rs" and SYSTEM_DBUS_RE.search(prod_code):
             violations.append(
                 f"[architecture] {rel}: zbus::Connection::system() is forbidden outside src/dbus.rs; use crate::dbus::system_bus()"
+            )
+
+        # Signal subscriptions must not wait forever on an unresponsive bus
+        if rel != "src/dbus.rs" and UNBOUNDED_SUBSCRIBE_RE.search(prod_code):
+            violations.append(
+                f"[architecture] {rel}: MessageStream::for_match_rule has no timeout; use crate::dbus::match_stream()"
             )
 
         # Single shared Tokio runtime

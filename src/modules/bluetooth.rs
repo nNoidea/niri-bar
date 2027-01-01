@@ -41,35 +41,35 @@ impl Drop for BluetoothModule {
 
 impl BluetoothModule {
     pub fn new(config: BluetoothConfig) -> Self {
+        Self::new_with_worker(config, true)
+    }
+
+    fn new_with_worker(config: BluetoothConfig, spawn_worker: bool) -> Self {
         let core = ModuleCore::new();
         let cfg = config.clone();
-        // Fast non-blocking rfkill seed at construction so `current_state` has
-        // real data immediately without blocking startup on BlueZ D-Bus I/O.
-        let (rfkill_ok, _) = Self::read_rfkill();
-        let initial = if rfkill_ok {
-            BluetoothState::Off
-        } else {
-            BluetoothState::Absent
-        };
-        let last: Arc<Mutex<BluetoothState>> = Arc::new(Mutex::new(initial));
+        // Hidden until the worker's first reading: no sysfs I/O on the GTK thread
+        // and no guessed "Off" while the adapter may be on.
+        let last: Arc<Mutex<BluetoothState>> = Arc::new(Mutex::new(BluetoothState::Absent));
         let fast_poll = Arc::new(AtomicBool::new(false));
 
-        spawn_dbus_poller(
-            core.clone(),
-            Arc::clone(&last),
-            DbusPollSpec {
-                tag: "bluetooth",
-                base_interval: Duration::from_secs(10),
-                max_interval: Duration::from_secs(30),
-                fast_poll: Some(Arc::clone(&fast_poll)),
-                degraded_msg: "No Bluetooth adapter found; hiding module",
-                degraded_is_warn: false,
-                is_transitional: |s| *s == BluetoothState::Loading,
-            },
-            Self::subscribe_triggers,
-            Self::read_bluetooth_state_full,
-            move |state, orient| Self::format_state_with_config(&cfg, state, orient),
-        );
+        if spawn_worker {
+            spawn_dbus_poller(
+                core.clone(),
+                Arc::clone(&last),
+                DbusPollSpec {
+                    tag: "bluetooth",
+                    base_interval: Duration::from_secs(10),
+                    max_interval: Duration::from_secs(30),
+                    fast_poll: Some(Arc::clone(&fast_poll)),
+                    degraded_msg: "No Bluetooth adapter found; hiding module",
+                    degraded_is_warn: false,
+                    is_transitional: |s| *s == BluetoothState::Loading,
+                },
+                Self::subscribe_triggers,
+                Self::read_bluetooth_state_full,
+                move |state, orient| Self::format_state_with_config(&cfg, state, orient),
+            );
+        }
 
         Self {
             config,
@@ -504,10 +504,20 @@ mod tests {
     }
 
     #[test]
+    fn test_bluetooth_initial_state_before_fetch_is_hidden() {
+        let m = BluetoothModule::new_with_worker(BluetoothConfig::default(), false);
+        assert!(
+            m.current_state(Orientation::Vertical).text.is_none(),
+            "Bluetooth module must stay hidden until first reading arrives"
+        );
+    }
+
+    #[test]
     fn test_current_state_uses_cached_last() {
         // `current_state` must be lock-only (no BlueZ D-Bus on GTK thread).
-        let m = BluetoothModule::new(BluetoothConfig::default());
-        let cached = crate::util::lock(&m.last).clone();
+        let m = BluetoothModule::new_with_worker(BluetoothConfig::default(), false);
+        let cached = BluetoothState::On;
+        *crate::util::lock(&m.last) = cached.clone();
         let expected = BluetoothModule::format_state_with_config(&m.config, &cached, Orientation::Vertical);
         let got = m.current_state(Orientation::Vertical);
         assert_eq!(got.text, expected.text);

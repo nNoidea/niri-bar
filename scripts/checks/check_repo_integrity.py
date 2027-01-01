@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+import re
+
 from common import RepoContext
 
 
 def run(ctx: RepoContext) -> list[str]:
     violations: list[str] = []
+    rust_version = re.search(
+        r'^rust-version = "([^"]+)"', ctx.read_text("Cargo.toml") or "", re.MULTILINE
+    )
 
     for spec_name in ("niri-bar.spec", "niri-bar-dev.spec"):
         content = ctx.read_text(spec_name)
         if content is None:
             violations.append(f"[integrity] Missing packaging spec: {spec_name}")
             continue
+        if rust_version and not re.search(
+            rf"^BuildRequires:\s+rust >= {re.escape(rust_version[1])}$", content, re.MULTILINE
+        ):
+            violations.append(
+                f"[integrity] {spec_name} must build-require rust >= {rust_version[1]}, "
+                "the rust-version in Cargo.toml"
+            )
         if "pkgconfig(gtk4)" not in content:
             violations.append(f"[integrity] {spec_name} must build-require pkgconfig(gtk4)")
         if "pkgconfig(gtk4-layer-shell-0)" not in content:
@@ -78,5 +90,7 @@ def run(ctx: RepoContext) -> list[str]:
             violations.append(f"[integrity] {rel} must configure Acquire::http::Timeout")
         if "scripts/checks/run.py" not in content:
             violations.append(f"[integrity] {rel} must run scripts/checks/run.py")
+        if "unittest discover -s scripts" not in content:
+            violations.append(f"[integrity] {rel} must run the script tests")
 
     return violations

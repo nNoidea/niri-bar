@@ -25,7 +25,8 @@ pub(super) struct PulseSession {
     rx_target: usize,
     pub(super) pending_event: bool,
     default_sink_name: Option<CString>,
-    default_channels: u8,
+    /// Channel volumes of the default sink, kept for its left/right balance.
+    default_volume: protocol::ChannelVolume,
 }
 
 impl PulseSession {
@@ -40,7 +41,7 @@ impl PulseSession {
             rx_target: protocol::DESCRIPTOR_SIZE,
             pending_event: false,
             default_sink_name: None,
-            default_channels: 2,
+            default_volume: protocol::ChannelVolume::muted(2),
         };
 
         let cookie = match pulseaudio::cookie_path_from_env() {
@@ -200,9 +201,14 @@ impl PulseSession {
             .or_else(|| sinks.first())
             .ok_or_else(|| "PulseAudio returned no sinks".to_string())?;
 
+        // At zero every channel is equal, so keep the last audible balance of the same sink.
+        let silent = selected.cvolume.channels().iter().all(|v| v.as_u32() == 0);
+        let same_sink = self.default_sink_name.as_ref() == Some(&selected.name)
+            && self.default_volume.channels().len() == selected.cvolume.channels().len();
+        if !(silent && same_sink) {
+            self.default_volume = selected.cvolume;
+        }
         self.default_sink_name = Some(selected.name.clone());
-        let ch = selected.cvolume.channels().len();
-        self.default_channels = u8::try_from(ch).unwrap_or(2).max(1);
 
         Ok(VolumeModule::from_pulse_sink(selected))
     }
@@ -224,7 +230,7 @@ impl PulseSession {
     pub(super) async fn handle_action(&mut self, action: PulseAction) -> Result<(), String> {
         match action {
             PulseAction::SetVolumeAndUnmute(target_vol) => {
-                self.set_default_mute(false).await?;
+                // Level first: unmuting first would play a moment at the old, maybe loud, level.
                 let sink_name = self
                     .default_sink_name
                     .clone()
@@ -232,10 +238,11 @@ impl PulseSession {
                 let cmd = protocol::Command::SetSinkVolume(protocol::SetDeviceVolumeParams {
                     device_index: None,
                     device_name: Some(sink_name),
-                    volume: VolumeModule::pct_to_channel_volume(target_vol, self.default_channels),
+                    volume: VolumeModule::scale_channel_volume(&self.default_volume, target_vol),
                 });
                 let seq = self.write_cmd(&cmd).await?;
-                self.wait_for_ack(seq).await
+                self.wait_for_ack(seq).await?;
+                self.set_default_mute(false).await
             }
             PulseAction::SetMute(mute) => self.set_default_mute(mute).await,
             PulseAction::CycleSink => {
@@ -276,27 +283,40 @@ impl VolumeModule {
         None
     }
 
+    #[cfg(test)]
     pub fn pct_to_channel_volume(pct: u32, num_channels: u8) -> protocol::ChannelVolume {
-        let channels = num_channels.clamp(1, 32);
-        let norm = f64::from(protocol::Volume::NORM.as_u32());
-        let raw = ((f64::from(pct) / 100.0) * norm).round() as u32;
-        let vol = protocol::Volume::from_u32_clamped(raw);
-        let mut cv = protocol::ChannelVolume::empty();
-        for _ in 0..channels {
-            cv.push(vol);
-        }
-        cv
+        Self::scale_channel_volume(&protocol::ChannelVolume::muted(num_channels), pct)
     }
 
-    pub fn channel_volume_to_pct(cv: &protocol::ChannelVolume) -> u32 {
-        let chans = cv.channels();
-        if chans.is_empty() {
-            return 0;
-        }
-        let sum: u64 = chans.iter().map(|v| u64::from(v.as_u32())).sum();
-        let avg = sum as f64 / chans.len() as f64;
+    /// `current` scaled so its loudest channel is at `pct`, keeping the left/right balance.
+    pub fn scale_channel_volume(current: &protocol::ChannelVolume, pct: u32) -> protocol::ChannelVolume {
         let norm = f64::from(protocol::Volume::NORM.as_u32());
-        ((avg / norm) * 100.0).round() as u32
+        let target = (f64::from(pct) / 100.0) * norm;
+        let chans = current.channels();
+        let loudest = chans.iter().map(|v| v.as_u32()).max().unwrap_or(0);
+        let mut scaled = protocol::ChannelVolume::empty();
+        let mut push = |share: f64| {
+            scaled.push(protocol::Volume::from_u32_clamped((target * share).round() as u32));
+        };
+        if chans.is_empty() {
+            push(1.0);
+        }
+        for v in chans {
+            push(if loudest == 0 {
+                1.0
+            } else {
+                f64::from(v.as_u32()) / f64::from(loudest)
+            });
+        }
+        scaled
+    }
+
+    /// Level of the loudest channel, as in PulseAudio's own mixers. An average would let
+    /// scrolling to the maximum push one side of an unbalanced sink past it.
+    pub fn channel_volume_to_pct(cv: &protocol::ChannelVolume) -> u32 {
+        let loudest = cv.channels().iter().map(|v| v.as_u32()).max().unwrap_or(0);
+        let norm = f64::from(protocol::Volume::NORM.as_u32());
+        ((f64::from(loudest) / norm) * 100.0).round() as u32
     }
 
     fn prop_str(props: &Props, prop: Prop) -> Option<String> {
@@ -374,6 +394,23 @@ mod tests {
             assert_eq!(cv.channels().len(), 2);
             assert_eq!(VolumeModule::channel_volume_to_pct(&cv), pct);
         }
+    }
+
+    #[test]
+    fn test_scaling_volume_keeps_left_right_balance_within_target() {
+        let norm = protocol::Volume::NORM.as_u32();
+        let mut unbalanced = protocol::ChannelVolume::empty();
+        unbalanced.push(protocol::Volume::from_u32_clamped(norm / 2));
+        unbalanced.push(protocol::Volume::from_u32_clamped(norm / 4));
+        assert_eq!(VolumeModule::channel_volume_to_pct(&unbalanced), 50);
+
+        let louder = VolumeModule::scale_channel_volume(&unbalanced, 100);
+        let raw: Vec<u32> = louder.channels().iter().map(|v| v.as_u32()).collect();
+        assert_eq!(raw, [norm, norm / 2], "balance kept and no channel above the target");
+        assert_eq!(VolumeModule::channel_volume_to_pct(&louder), 100);
+
+        let from_zero = VolumeModule::scale_channel_volume(&protocol::ChannelVolume::muted(2), 30);
+        assert_eq!(from_zero, VolumeModule::pct_to_channel_volume(30, 2));
     }
 
     #[test]

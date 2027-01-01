@@ -69,7 +69,7 @@ src/
 │   ├── model.rs         # Pure Niri IPC serde structs & Event enum
 │   ├── state.rs         # Pure AppState event reducer + drag-safe dispatch helper
 │   ├── ipc.rs           # Async Unix socket client, bounded line reader, Niri actions
-│   ├── output_match.rs  # Pure GDK-to-Niri MonitorFingerprint matching
+│   ├── output_match.rs  # GDK-to-Niri MonitorFingerprint matching (pure matcher + thin GDK lookup)
 │   ├── viewport.rs      # Pure window filtering, spatial sorting, TaskbarViewport
 │   ├── taskbar.rs       # GTK TaskbarWidget rendering & reconciliation
 │   └── drag/
@@ -120,4 +120,4 @@ src/
 - Use `crate::util::run_gtk_test(|| { ... })` for any test touching GTK/GDK widgets or CSS.
 - Use `crate::util::TestTempDir::new("tag")` for temporary files/directories.
 - Always shut down any module/service started in a test (or prefer pure unit tests on parsers/state reducers without spawning live workers).
-- Keep all repo/CI/packaging integrity checks in `scripts/test_*.py` rather than Rust `#[test]`s.
+- Keep all repo/CI/packaging integrity checks in `scripts/checks/check_*.py` rather than Rust `#[test]`s.

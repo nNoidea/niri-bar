@@ -18,7 +18,7 @@ use crate::niri::{AppState, NiriService};
 
 struct WindowWidget {
     button: Button,
-    icon_key: Rc<RefCell<String>>,
+    icon_key: String,
     icon_scale: i32,
     is_focused: bool,
     tooltip: String,
@@ -146,7 +146,7 @@ fn apply_existing_widget_state(
         widget.tooltip.clear();
     }
 
-    if *widget.icon_key.borrow() != view.icon_key || widget.icon_scale != view.scale_factor {
+    if widget.icon_key != view.icon_key || widget.icon_scale != view.scale_factor {
         if let Some(img) = widget.button.child().and_then(|c| c.downcast::<gtk::Image>().ok()) {
             crate::icon::update_app_image_with_pid(
                 &img,
@@ -164,7 +164,7 @@ fn apply_existing_widget_state(
             );
             widget.button.set_child(Some(&img));
         }
-        *widget.icon_key.borrow_mut() = view.icon_key.to_string();
+        widget.icon_key = view.icon_key.to_string();
         widget.icon_scale = view.scale_factor;
     }
 }
@@ -187,12 +187,7 @@ fn attach_middle_click_close(button: &Button, window_id: u64) {
     button.add_controller(middle_click);
 }
 
-fn attach_drag_and_click_gesture(
-    button: &Button,
-    window_id: u64,
-    shared_icon_key: &Rc<RefCell<String>>,
-    ctx: DragButtonCtx<'_>,
-) {
+fn attach_drag_and_click_gesture(button: &Button, window_id: u64, ctx: DragButtonCtx<'_>) {
     // Capture-phase GestureDrag grabs the pointer sequence in `connect_drag_begin`
     // so `connect_drag_update` keeps receiving motion after leaving the button.
     let current_output_ref = Rc::clone(ctx.current_output);
@@ -203,7 +198,6 @@ fn attach_drag_and_click_gesture(
     let state_press = Arc::clone(ctx.state);
     let state_motion = Arc::clone(ctx.state);
     let state_end = Arc::clone(ctx.state);
-    let shared_icon_key_motion = Rc::clone(shared_icon_key);
     let vp_press = Rc::clone(ctx.viewport);
     let vp_motion = Rc::clone(ctx.viewport);
     let bar_pos = ctx.bar_position;
@@ -275,8 +269,7 @@ fn attach_drag_and_click_gesture(
             b.add_css_class("drag-placeholder");
             // Spawn overlays BEFORE cursor so new overlay windows inherit drag cursor.
             spawn_monitor_overlays(&drag_update_ctrl, &state_motion, &niri_tx_motion, window_id, &b);
-            let current_key = shared_icon_key_motion.borrow().clone();
-            apply_drag_cursor_globally(&current_key, icon_sz, Some(&b));
+            apply_drag_cursor_globally(icon_sz, Some(&b));
         }
 
         let ((current_global_x, current_global_y), hover) = {
@@ -325,7 +318,7 @@ fn attach_drag_and_click_gesture(
     button.add_controller(drag_gesture);
 }
 
-fn create_window_button(view: &WindowRenderView<'_>, ctx: DragButtonCtx<'_>) -> (Button, Rc<RefCell<String>>) {
+fn create_window_button(view: &WindowRenderView<'_>, ctx: DragButtonCtx<'_>) -> Button {
     let window_id = view.window.id;
     let button = Button::new();
     button.add_css_class("app-button");
@@ -335,7 +328,6 @@ fn create_window_button(view: &WindowRenderView<'_>, ctx: DragButtonCtx<'_>) -> 
     button.set_focusable(false);
     button.set_cursor_from_name(Some("pointer"));
 
-    let shared_icon_key = Rc::new(RefCell::new(view.icon_key.to_string()));
     if view.window.is_focused {
         button.add_css_class("focused");
     }
@@ -354,10 +346,10 @@ fn create_window_button(view: &WindowRenderView<'_>, ctx: DragButtonCtx<'_>) -> 
 
     if !view.is_ghost_preview {
         attach_middle_click_close(&button, window_id);
-        attach_drag_and_click_gesture(&button, window_id, &shared_icon_key, ctx);
+        attach_drag_and_click_gesture(&button, window_id, ctx);
     }
 
-    (button, shared_icon_key)
+    button
 }
 
 fn snapshot_windows_for_reconcile(
@@ -648,7 +640,7 @@ impl TaskbarWidget {
                 }
                 self.active_widgets.borrow_mut().insert(win_id, widget);
             } else {
-                let (button, shared_icon_key) = create_window_button(
+                let button = create_window_button(
                     &view,
                     DragButtonCtx {
                         state: &ctx.niri_service.state,
@@ -670,7 +662,7 @@ impl TaskbarWidget {
                     win_id,
                     WindowWidget {
                         button,
-                        icon_key: shared_icon_key,
+                        icon_key: icon_key.to_string(),
                         icon_scale: scale_factor,
                         is_focused: window.is_focused,
                         tooltip: if ctx.config.show_tooltips {
@@ -1232,6 +1224,7 @@ mod tests {
                 .unwrap();
             let img_1x = btn_1x.child().unwrap().downcast::<gtk::Image>().unwrap();
             assert_eq!(img_1x.pixel_size(), 20);
+            crate::icon::settle_icon(&img_1x);
             assert_eq!(
                 img_1x.paintable().unwrap().intrinsic_width(),
                 20,
@@ -1258,6 +1251,7 @@ mod tests {
                 .unwrap();
             let img_2x = btn_2x.child().unwrap().downcast::<gtk::Image>().unwrap();
             assert_eq!(img_2x.pixel_size(), 20);
+            crate::icon::settle_icon(&img_2x);
             assert_eq!(
                 img_2x.paintable().unwrap().intrinsic_width(),
                 40,
@@ -1276,6 +1270,7 @@ mod tests {
             assert_eq!(tb_1x.active_widgets.borrow().get(&701).unwrap().icon_scale, 2);
             let img_after = btn_1x.child().unwrap().downcast::<gtk::Image>().unwrap();
             assert_eq!(img_after.pixel_size(), 20);
+            crate::icon::settle_icon(&img_after);
             assert_eq!(
                 img_after.paintable().unwrap().intrinsic_width(),
                 40,

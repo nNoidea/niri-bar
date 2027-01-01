@@ -1,8 +1,8 @@
 [package]
 name = "niri-bar"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.93"
 authors = ["nNoidea"]
 description = "A fast, lightweight, standalone Wayland status bar and spatial window taskbar for Niri"
 license = "GPL-3.0-or-later"

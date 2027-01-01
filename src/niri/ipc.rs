@@ -25,18 +25,27 @@ pub fn build_action_request(action_payload: serde_json::Value) -> String {
     format!("{req}\n")
 }
 
+/// Describe a JSON parse failure without echoing payload contents, which may hold
+/// window titles. `serde_json` quotes offending values in its own message, so that
+/// text is kept only in forms that carry field and type names.
+fn describe_json_error(e: &serde_json::Error, line: &str) -> String {
+    let msg = e.to_string();
+    let only_names = (msg.starts_with("missing field") || msg.starts_with("invalid type")) && !msg.contains('"');
+    let reason = if only_names {
+        msg
+    } else {
+        format!("{:?} error at line {} column {}", e.classify(), e.line(), e.column())
+    };
+    format!("{reason} ({} bytes)", line.len())
+}
+
 /// Parse a `{"Ok": …}` / `{"Err": …}` Niri response line.
-/// Parse errors include a 500-char snippet (never unbounded payloads/titles).
+/// Parse errors never include payload contents (see [`describe_json_error`]).
 pub fn parse_niri_response<T: serde::de::DeserializeOwned>(line: &str) -> Result<T, String> {
     match serde_json::from_str::<NiriResponse<T>>(line.trim()) {
         Ok(NiriResponse::Ok(val)) => Ok(val),
         Ok(NiriResponse::Err(err)) => Err(format!("Niri error: {err}")),
-        Err(e) => {
-            // Truncate: responses can be large (window lists) and may contain
-            // window titles; never dump unbounded payloads into logs/errors.
-            let snippet: String = line.trim().chars().take(500).collect();
-            Err(format!("Failed to parse response: {e}. Line: {snippet}"))
-        }
+        Err(e) => Err(format!("Failed to parse response: {}", describe_json_error(&e, line))),
     }
 }
 
@@ -269,19 +278,31 @@ pub async fn read_event_line<R: tokio::io::AsyncBufRead + Unpin>(
     read_event_line_bounded(reader, buf, MAX_IPC_LINE).await
 }
 
+/// Name of an externally tagged event (`{"Name":…`), readable even if the rest is malformed.
+fn event_name(line: &str) -> &str {
+    line.strip_prefix("{\"")
+        .and_then(|rest| rest.split_once('"'))
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("unknown")
+}
+
+fn parse_event(line: &str) -> Result<Event, String> {
+    serde_json::from_str::<Event>(line).map_err(|e| {
+        format!(
+            "Failed to parse IPC event {}: {}",
+            event_name(line),
+            describe_json_error(&e, line)
+        )
+    })
+}
+
 pub fn parse_event_line(line_str: &str) -> Option<Event> {
     let trimmed = line_str.trim();
     if trimmed.is_empty() {
         return None;
     }
-    match serde_json::from_str::<Event>(trimmed) {
-        Ok(event) => Some(event),
-        Err(e) => {
-            let snippet: String = trimmed.chars().take(500).collect();
-            log_warn!("niri", "Failed to parse IPC event: {}. Payload: {}", e, snippet);
-            None
-        }
-    }
+    parse_event(trimmed).map_err(|e| log_warn!("niri", "{e}")).ok()
 }
 
 #[cfg(test)]
@@ -328,6 +349,37 @@ mod tests {
         let parsed: Result<serde_json::Value, String> = parse_niri_response(line);
         assert!(parsed.is_err());
         assert!(parsed.unwrap_err().contains("Failed to parse response"));
+    }
+
+    #[test]
+    fn test_parse_errors_never_expose_payload_contents() {
+        #[derive(serde::Deserialize, Debug)]
+        struct WinList {
+            #[serde(rename = "Windows")]
+            _windows: Vec<WindowInfo>,
+        }
+        // Each window list breaks the schema differently. serde_json quotes the
+        // offending value in its own message, so that text must not leak either.
+        let bad_windows = [
+            r#"{"id":"SecretTitle","title":"SecretTitle"}"#,
+            r#"{"title":"SecretTitle","is_focused":null}"#,
+            r#"{"id":1,"title":"SecretTitle","layout":"SecretTitle"}"#,
+            r#"{"id":1,"title":"SecretTitle"#,
+        ];
+        for win in bad_windows {
+            let response = format!(r#"{{"Ok":{{"Windows":[{win}]}}}}"#);
+            let err = parse_niri_response::<WinList>(&response).expect_err("malformed response must fail");
+            assert!(err.contains("Failed to parse response"), "got: {err}");
+            assert!(!err.contains("Secret"), "response error leaked payload: {err}");
+
+            let event = format!(r#"{{"WindowsChanged":{{"windows":[{win}]}}}}"#);
+            let err = parse_event(&event).expect_err("malformed event must fail");
+            assert!(err.contains("WindowsChanged"), "must name the event, got: {err}");
+            assert!(!err.contains("Secret"), "event error leaked payload: {err}");
+        }
+        // Errors that only name fields and types stay readable for diagnosis.
+        let err = parse_event(r#"{"WindowClosed":{}}"#).expect_err("missing id must fail");
+        assert!(err.contains("missing field `id`"), "got: {err}");
     }
 
     #[test]

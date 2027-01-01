@@ -108,8 +108,8 @@ pub fn reconcile_monitors(
     modules: &SharedModules,
 ) -> bool {
     // NOTE: no blocking IPC fetches here. `NiriService` owns outputs/workspaces
-    // freshness on its background thread (event stream + `OutputsChanged`
-    // refetch without holding the state lock). Fetching synchronously would
+    // freshness on its background thread (event stream + refetch on
+    // GDK monitor signals, without holding the state lock). Fetching synchronously would
     // stall the GTK main thread on Unix-socket round-trips per hotplug/wakeup.
     // 1. Discover all currently valid GDK monitors
     let all_monitors = display_monitors(display);
@@ -280,8 +280,7 @@ pub fn make_reconcile_scheduler(ctx: &ReconcileCtx) -> Rc<dyn Fn()> {
     })
 }
 
-/// Wire GDK monitor hotplug signals (`monitor_added`, zero-geometry `notify::geometry`,
-/// `monitor_removed`) and systemd-logind `PrepareForSleep` resume reconciliation.
+/// Wire GDK monitor hotplug and layout signals (added, removed, moved, resized, rescaled) and systemd-logind `PrepareForSleep` resume reconciliation.
 pub fn connect_monitor_and_sleep_signals(
     display: &gdk::Display,
     niri: &Arc<NiriService>,
@@ -315,8 +314,21 @@ pub fn connect_monitor_and_sleep_signals(
     }
 
     // Monitor hotplug signals via GDK4's `display.monitors()` ListModel.
-    // Every hotplug signal triggers an off-thread `refresh_outputs_async` so the
-    // Niri snapshot postdates the signal even if GDK races `OutputsChanged`.
+    // Every signal triggers an off-thread `refresh_outputs_async` so the Niri snapshot
+    // postdates it; released Niri versions do not send `OutputsChanged`.
+    let on_layout: Rc<dyn Fn()> = {
+        let sched = Rc::clone(schedule_reconcile);
+        let niri = Arc::clone(niri);
+        Rc::new(move || {
+            log_info!("monitor", "Monitor layout changed; refreshing outputs");
+            niri.refresh_outputs_async();
+            sched();
+        })
+    };
+    for monitor in display_monitors(display) {
+        watch_monitor_layout(&monitor, &on_layout);
+    }
+    let on_layout_hotplug = Rc::clone(&on_layout);
     let sched_hotplug = Rc::clone(schedule_reconcile);
     let niri_hotplug = Arc::clone(niri);
     display
@@ -329,51 +341,57 @@ pub fn connect_monitor_and_sleep_signals(
             niri_hotplug.refresh_outputs_async();
             sched_hotplug();
 
-            // GDK may report a newly added monitor before the Wayland compositor has
-            // sent its geometry (width == 0). Subscribe to the GObject notify::geometry
-            // signal so we re-reconcile the instant the real geometry arrives.
             for idx in position..position.saturating_add(added) {
-                let Some(monitor) = list.item(idx).and_then(|obj| obj.downcast::<gdk::Monitor>().ok()) else {
-                    continue;
-                };
-                if monitor.geometry().width() == 0 {
-                    log_info!(
-                        "monitor",
-                        "New monitor has zero geometry, subscribing to notify::geometry"
-                    );
-                    let sched = Rc::clone(&sched_hotplug);
-                    let niri_geom = Arc::clone(&niri_hotplug);
-                    let handler = Rc::new(Cell::new(None::<glib::SignalHandlerId>));
-                    let handler_clone = Rc::clone(&handler);
-                    let mon_weak = monitor.downgrade();
-                    let id = monitor.connect_notify_local(Some("geometry"), move |mon, _| {
-                        let geom = mon.geometry();
-                        if geom.width() > 0 {
-                            log_info!(
-                                "monitor",
-                                "Monitor geometry now available ({}x{}), reconciling",
-                                geom.width(),
-                                geom.height()
-                            );
-                            niri_geom.refresh_outputs_async();
-                            sched();
-                            // One-shot: disconnect to avoid accumulation.
-                            if let Some(mon_strong) = mon_weak.upgrade() {
-                                if let Some(hid) = handler_clone.take() {
-                                    mon_strong.disconnect(hid);
-                                }
-                            }
-                        }
-                    });
-                    handler.set(Some(id));
+                if let Some(monitor) = list.item(idx).and_then(|obj| obj.downcast::<gdk::Monitor>().ok()) {
+                    watch_monitor_layout(&monitor, &on_layout_hotplug);
                 }
             }
         });
 }
 
+/// Call `on_change` whenever `monitor` is moved, resized or rescaled.
+///
+/// GDK may list a monitor before the compositor has sent its geometry (width 0), and Niri sends no
+/// event for a runtime scale or position change, so this is the only signal for both.
+fn watch_monitor_layout(monitor: &gdk::Monitor, on_change: &Rc<dyn Fn()>) {
+    for property in ["geometry", "scale-factor", "scale"] {
+        let on_change = Rc::clone(on_change);
+        monitor.connect_notify_local(Some(property), move |mon, _| {
+            if mon.geometry().width() > 0 {
+                on_change();
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_layout_changes_of_a_known_monitor_are_reported() {
+        crate::util::run_gtk_test(|| {
+            let display = gdk::Display::default().unwrap();
+            let Some(monitor) = display_monitors(&display)
+                .into_iter()
+                .find(|m| m.geometry().width() > 0)
+            else {
+                return;
+            };
+            let calls = Rc::new(Cell::new(0));
+            let calls_cb = Rc::clone(&calls);
+            let on_change: Rc<dyn Fn()> = Rc::new(move || calls_cb.set(calls_cb.get() + 1));
+            watch_monitor_layout(&monitor, &on_change);
+            monitor.notify("geometry");
+            monitor.notify("scale-factor");
+            monitor.notify("geometry");
+            assert_eq!(
+                calls.get(),
+                3,
+                "every layout change must be reported, not only the first"
+            );
+        });
+    }
 
     #[test]
     fn test_reconcile_gate_coalesces_queued_calls_and_tracks_reentrant() {
