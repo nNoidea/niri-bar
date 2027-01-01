@@ -11,6 +11,7 @@ pub const PHYSICAL_TOLERANCE_MM: i32 = 10;
 /// GTK-free fingerprint so output matching is unit-testable without a display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorFingerprint {
+    pub connector: Option<String>,
     pub x: i32,
     pub y: i32,
     pub make: Option<String>,
@@ -24,13 +25,21 @@ fn fuzzy_match(candidate: Option<&str>, target_lower: &str) -> bool {
     !low.is_empty() && (target_lower.contains(&low) || low.contains(target_lower))
 }
 
-/// Pure output matching (steps 1-6). `single_monitor_system` gates the
+/// Pure output matching (steps 0-6). `single_monitor_system` gates the
 /// single-output fallback so tests don't need `gdk::Display`.
 pub fn match_output_for_monitor(
     fp: &MonitorFingerprint,
     outputs: &HashMap<String, OutputInfo>,
     single_monitor_system: bool,
 ) -> Option<String> {
+    // 0. Exact Wayland connector name match (e.g. "DP-1", "eDP-1").
+    // Disambiguates identical monitors and overlapping layouts deterministically.
+    if let Some(ref conn) = fp.connector {
+        if outputs.contains_key(conn) {
+            return Some(conn.clone());
+        }
+    }
+
     // 1. Logical geometry match. Candidates, not first-hit: overlapping
     // outputs (mirrored `position x=0 y=0` pairs, or a hotplug transient)
     // match the same point, and `HashMap` order is random — returning the
@@ -132,6 +141,7 @@ pub fn match_output_for_monitor(
 pub fn detect_monitor_output(monitor: &gdk::Monitor, outputs: &HashMap<String, OutputInfo>) -> Option<String> {
     let geom = monitor.geometry();
     let fp = MonitorFingerprint {
+        connector: monitor.connector().map(|s| s.to_string()),
         x: geom.x(),
         y: geom.y(),
         make: monitor.manufacturer().map(|s| s.to_string()),
@@ -181,6 +191,7 @@ mod tests {
             test_output(Some(logical_output(1920, 0, 1.0)), "ExampleVendorA", "Model-27"),
         );
         let fp = MonitorFingerprint {
+            connector: None,
             x: 1925,
             y: 5,
             make: None,
@@ -196,6 +207,7 @@ mod tests {
         let mut outputs = HashMap::new();
         outputs.insert("eDP-1".into(), test_output(Some(logical_output(0, 0, 2.0)), "", ""));
         let fp = MonitorFingerprint {
+            connector: None,
             x: 2,
             y: -3,
             make: None,
@@ -217,6 +229,7 @@ mod tests {
         outputs.insert("DP-1".into(), out);
 
         let fp_phys = MonitorFingerprint {
+            connector: None,
             x: 9999,
             y: 9999,
             make: Some("Other".into()),
@@ -230,6 +243,7 @@ mod tests {
         );
 
         let fp_mm = MonitorFingerprint {
+            connector: None,
             x: 9999,
             y: 9999,
             make: Some("EXAMPLEVENDORA".into()),
@@ -248,6 +262,7 @@ mod tests {
         let mut outputs = HashMap::new();
         outputs.insert("DP-1".into(), test_output(None, "", ""));
         let fp = MonitorFingerprint {
+            connector: None,
             x: 9999,
             y: 9999,
             make: None,
@@ -270,6 +285,7 @@ mod tests {
         outputs.insert("DP-1".into(), external);
 
         let fp_external = MonitorFingerprint {
+            connector: None,
             x: 5,
             y: 5,
             make: Some("DisplayVendor".into()),
@@ -285,6 +301,7 @@ mod tests {
         }
 
         let fp_laptop = MonitorFingerprint {
+            connector: None,
             x: 5,
             y: 5,
             make: Some("PanelMaker".into()),
@@ -309,6 +326,7 @@ mod tests {
             outputs.insert(name.into(), out);
         }
         let fp = MonitorFingerprint {
+            connector: None,
             x: 5,
             y: 5,
             make: Some("Same".into()),
@@ -319,6 +337,26 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(match_output_for_monitor(&fp, &outputs, false), Some("DP-1".to_string()));
         }
+
+        // Exact connector match picks DP-2 even when geometry/make/model are identical.
+        let fp_dp2 = MonitorFingerprint {
+            connector: Some("DP-2".into()),
+            ..fp
+        };
+        assert_eq!(
+            match_output_for_monitor(&fp_dp2, &outputs, false),
+            Some("DP-2".to_string())
+        );
+
+        // Unknown connector falls back to heuristics.
+        let fp_unknown_conn = MonitorFingerprint {
+            connector: Some("HDMI-A-9".into()),
+            ..fp_dp2
+        };
+        assert_eq!(
+            match_output_for_monitor(&fp_unknown_conn, &outputs, false),
+            Some("DP-1".to_string())
+        );
     }
 
     #[test]

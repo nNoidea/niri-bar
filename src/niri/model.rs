@@ -104,6 +104,9 @@ pub enum Event {
     WindowLayoutsChanged {
         changes: Vec<(u64, WindowLayout)>,
     },
+    ConfigLoaded {
+        failed: bool,
+    },
     Other,
 }
 
@@ -146,6 +149,7 @@ impl Event {
             Event::WindowLayoutsChanged { changes } => {
                 format!("WindowLayoutsChanged(count: {})", changes.len())
             }
+            Event::ConfigLoaded { failed } => format!("ConfigLoaded(failed: {failed})"),
             Event::Other => "Other".to_string(),
         }
     }
@@ -202,6 +206,7 @@ impl<'de> Deserialize<'de> for Event {
                     WindowFocusChanged { id: Option<u64> },
                     WorkspaceActiveWindowChanged { workspace_id: u64, active_window_id: Option<u64> },
                     WindowLayoutsChanged { changes: Vec<(u64, WindowLayout)> },
+                    ConfigLoaded { failed: bool },
                 )
             }
         }
@@ -364,6 +369,14 @@ mod tests {
             }
             _ => panic!("Expected OutputsChanged variant"),
         }
+    }
+
+    #[test]
+    fn test_deserialize_config_loaded() {
+        let json = r#"{"ConfigLoaded":{"failed":false}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(event, Event::ConfigLoaded { failed: false });
+        assert_eq!(event.privacy_summary(), "ConfigLoaded(failed: false)");
     }
 
     #[test]

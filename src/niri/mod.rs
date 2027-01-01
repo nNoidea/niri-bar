@@ -106,6 +106,17 @@ async fn process_ipc_event(
         return;
     }
 
+    if let Event::ConfigLoaded { failed: false } = &event {
+        if let Some(fetched_outputs) =
+            ok_logged(ipc::fetch_outputs().await, "Outputs refetch failed after ConfigLoaded")
+        {
+            if crate::util::lock(state).apply_outputs_snapshot(fetched_outputs) {
+                crate::util::nudge(update_tx);
+            }
+        }
+        return;
+    }
+
     let warm_targets = match &event {
         Event::WindowsChanged { windows } => Some(windows.clone()),
         Event::WindowOpenedOrChanged { window } => Some(vec![window.clone()]),

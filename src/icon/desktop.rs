@@ -2,20 +2,40 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-static DESKTOP_ENTRIES: OnceLock<Mutex<Option<HashMap<String, String>>>> = OnceLock::new();
-static XDG_ICON_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+const CACHE_REFRESH_TTL: Duration = Duration::from_secs(30);
 
-fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+struct CachedLookup<T> {
+    value: Option<T>,
+    authoritative: bool,
+    cached_at: Instant,
+}
+
+impl<T> CachedLookup<T> {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.authoritative || now.saturating_duration_since(self.cached_at) < CACHE_REFRESH_TTL
+    }
+}
+
+struct DesktopIndex {
+    entries: HashMap<String, String>,
+    loaded_at: Instant,
+}
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, CachedLookup<String>>>> = OnceLock::new();
+static DESKTOP_ENTRIES: OnceLock<Mutex<Option<DesktopIndex>>> = OnceLock::new();
+static XDG_ICON_PATH_CACHE: OnceLock<Mutex<HashMap<String, CachedLookup<PathBuf>>>> = OnceLock::new();
+
+fn icon_cache() -> &'static Mutex<HashMap<String, CachedLookup<String>>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn desktop_entries() -> &'static Mutex<Option<HashMap<String, String>>> {
+fn desktop_entries() -> &'static Mutex<Option<DesktopIndex>> {
     DESKTOP_ENTRIES.get_or_init(|| Mutex::new(None))
 }
 
-fn xdg_icon_path_cache() -> &'static Mutex<HashMap<String, Option<PathBuf>>> {
+fn xdg_icon_path_cache() -> &'static Mutex<HashMap<String, CachedLookup<PathBuf>>> {
     XDG_ICON_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -149,7 +169,9 @@ fn load_desktop_entries() -> HashMap<String, String> {
     map
 }
 
-pub fn match_app_id_to_icon(app_id: &str, entries: &HashMap<String, String>) -> Option<String> {
+/// Match `app_id` against indexed `.desktop` entries only (without falling back
+/// to `app_id` itself as an icon name).
+fn lookup_in_desktop_entries(app_id: &str, entries: &HashMap<String, String>) -> Option<String> {
     let key = app_id.to_lowercase();
 
     // 1. Direct match in desktop entries
@@ -166,39 +188,83 @@ pub fn match_app_id_to_icon(app_id: &str, entries: &HashMap<String, String>) -> 
         }
     }
 
+    None
+}
+
+#[cfg(test)]
+pub fn match_app_id_to_icon(app_id: &str, entries: &HashMap<String, String>) -> Option<String> {
+    if let Some(icon) = lookup_in_desktop_entries(app_id, entries) {
+        return Some(icon);
+    }
+
     // 3. Fallback: app_id itself might be the icon name
     resolve_icon_path_or_name(app_id)
 }
 
-fn ensure_desktop_entries_loaded() -> Option<HashMap<String, String>> {
-    let already_loaded = {
+fn index_is_stale(loaded_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(loaded_at) >= CACHE_REFRESH_TTL
+}
+
+fn ensure_desktop_entries_loaded(allow_refresh: bool) -> Option<DesktopIndex> {
+    let now = Instant::now();
+    let needs_load = {
         let lock = crate::util::lock(desktop_entries());
-        lock.is_some()
+        match lock.as_ref() {
+            None => true,
+            Some(idx) => allow_refresh && index_is_stale(idx.loaded_at, now),
+        }
     };
-    if already_loaded {
+    if !needs_load {
         return None;
     }
     // Build the index outside the mutex so early UI lookups don't block on disk I/O.
-    Some(load_desktop_entries())
+    Some(DesktopIndex {
+        entries: load_desktop_entries(),
+        loaded_at: Instant::now(),
+    })
 }
 
 pub fn find_app_icon(app_id: &str) -> Option<String> {
     const MAX_CACHE: usize = 512;
-    // Fast path without holding any lock across I/O.
+    let now = Instant::now();
+    // 1. Fast path: per-app_id cache (desktop hits stay fresh; fallback/misses expire after TTL).
     {
         let cache = crate::util::lock(icon_cache());
-        if let Some(cached) = cache.get(app_id) {
-            return cached.clone();
+        if let Some(entry) = cache.get(app_id) {
+            if entry.is_fresh(now) {
+                return entry.value.clone();
+            }
         }
     }
-    let prebuilt = ensure_desktop_entries_loaded();
-    let res = {
-        let mut entries_lock = crate::util::lock(desktop_entries());
-        let entries = match prebuilt {
-            Some(map) => entries_lock.get_or_insert(map),
-            None => entries_lock.get_or_insert_with(load_desktop_entries),
-        };
-        match_app_id_to_icon(app_id, entries)
+    // 2. Check already-loaded desktop index before touching disk so opening any
+    //    previously installed app never triggers a synchronous directory walk.
+    let existing_lookup = {
+        let entries_lock = crate::util::lock(desktop_entries());
+        entries_lock.as_ref().map(|idx| {
+            let hit = lookup_in_desktop_entries(app_id, &idx.entries);
+            let stale = index_is_stale(idx.loaded_at, now);
+            (hit, stale)
+        })
+    };
+    let (res, authoritative) = match existing_lookup {
+        Some((Some(found), _)) => (Some(found), true),
+        Some((None, false)) => (resolve_icon_path_or_name(app_id), false),
+        Some((None, true)) | None => {
+            // Missed in existing stale index (or index not loaded yet): reload off-lock.
+            let prebuilt = ensure_desktop_entries_loaded(true);
+            let mut entries_lock = crate::util::lock(desktop_entries());
+            if let Some(fresh_idx) = prebuilt {
+                *entries_lock = Some(fresh_idx);
+            }
+            let idx = entries_lock.get_or_insert_with(|| DesktopIndex {
+                entries: load_desktop_entries(),
+                loaded_at: Instant::now(),
+            });
+            match lookup_in_desktop_entries(app_id, &idx.entries) {
+                Some(found) => (Some(found), true),
+                None => (resolve_icon_path_or_name(app_id), false),
+            }
+        }
     };
     {
         let mut cache = crate::util::lock(icon_cache());
@@ -206,7 +272,14 @@ pub fn find_app_icon(app_id: &str) -> Option<String> {
         if cache.len() >= MAX_CACHE {
             cache.clear();
         }
-        cache.insert(app_id.to_string(), res.clone());
+        cache.insert(
+            app_id.to_string(),
+            CachedLookup {
+                value: res.clone(),
+                authoritative,
+                cached_at: Instant::now(),
+            },
+        );
     }
     res
 }
@@ -214,9 +287,9 @@ pub fn find_app_icon(app_id: &str) -> Option<String> {
 /// Preload desktop entries off the GTK thread at startup.
 pub fn preload_desktop_entries_async() {
     crate::runtime::spawn_blocking(|| {
-        if let Some(map) = ensure_desktop_entries_loaded() {
+        if let Some(idx) = ensure_desktop_entries_loaded(false) {
             let mut entries_lock = crate::util::lock(desktop_entries());
-            entries_lock.get_or_insert(map);
+            entries_lock.get_or_insert(idx);
         }
     });
 }
@@ -237,10 +310,13 @@ pub(crate) fn resolve_icon_path_or_name(icon: &str) -> Option<String> {
 pub(crate) fn resolve_xdg_icon(name: &str) -> Option<PathBuf> {
     const MAX_XDG_CACHE: usize = 512;
     let safe = crate::icon::sanitize_icon_name(name)?;
+    let now = Instant::now();
     {
         let cache = crate::util::lock(xdg_icon_path_cache());
-        if let Some(cached) = cache.get(&safe) {
-            return cached.clone();
+        if let Some(entry) = cache.get(&safe) {
+            if entry.is_fresh(now) {
+                return entry.value.clone();
+            }
         }
     }
     let found = resolve_xdg_icon_in_dirs(&safe, &get_data_dirs());
@@ -249,7 +325,14 @@ pub(crate) fn resolve_xdg_icon(name: &str) -> Option<PathBuf> {
         if cache.len() >= MAX_XDG_CACHE {
             cache.clear();
         }
-        cache.insert(safe, found.clone());
+        cache.insert(
+            safe,
+            CachedLookup {
+                authoritative: found.is_some(),
+                value: found.clone(),
+                cached_at: Instant::now(),
+            },
+        );
     }
     found
 }
@@ -545,5 +628,55 @@ Icon=list-add
         assert_eq!(resolve_icon_path_or_name("../../../../tmp/evil"), None);
         assert_eq!(resolve_icon_path_or_name("../secret"), None);
         assert_eq!(resolve_icon_path_or_name("/tmp/../etc/passwd"), None);
+    }
+
+    #[test]
+    fn test_cached_lookup_expires_non_authoritative_entries_only() {
+        let now = Instant::now();
+        let positive = CachedLookup {
+            value: Some("my-icon".to_string()),
+            authoritative: true,
+            cached_at: now - Duration::from_secs(3600),
+        };
+        assert!(positive.is_fresh(now), "Authoritative desktop/XDG hits stay fresh");
+
+        let recent_fallback = CachedLookup {
+            value: Some("org.new.app".to_string()),
+            authoritative: false,
+            cached_at: now - Duration::from_secs(5),
+        };
+        assert!(recent_fallback.is_fresh(now), "Recent fallback/miss stays fresh");
+
+        let stale_fallback = CachedLookup {
+            value: Some("org.new.app".to_string()),
+            authoritative: false,
+            cached_at: now - CACHE_REFRESH_TTL - Duration::from_secs(1),
+        };
+        assert!(
+            !stale_fallback.is_fresh(now),
+            "Expired fallback/miss entry must trigger refresh for newly installed apps"
+        );
+    }
+
+    #[test]
+    fn test_lookup_in_desktop_entries_distinguishes_indexed_vs_fallback() {
+        let mut entries = HashMap::new();
+        entries.insert("org.example.app".to_string(), "example-icon".to_string());
+
+        assert_eq!(
+            lookup_in_desktop_entries("org.example.app", &entries).as_deref(),
+            Some("example-icon"),
+            "Indexed desktop entry must match authoritatively"
+        );
+        assert_eq!(
+            lookup_in_desktop_entries("org.new.app", &entries),
+            None,
+            "Unindexed app_id must miss desktop lookup so stale index can refresh"
+        );
+        assert_eq!(
+            match_app_id_to_icon("org.new.app", &entries).as_deref(),
+            Some("org.new.app"),
+            "Full matcher still falls back to app_id as icon name"
+        );
     }
 }

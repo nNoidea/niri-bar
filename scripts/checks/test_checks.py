@@ -130,6 +130,7 @@ class ArchitectureCheckTest(unittest.TestCase):
                 "}\n"
             ),
             "src/config.rs": "use gtk::prelude::*;\n",
+            "src/logger.rs": "pub fn emit() { eprintln!(\"boom\"); }\n",
             "src/undocumented.rs": "fn ok() {}\n",
         })
         try:
@@ -137,6 +138,7 @@ class ArchitectureCheckTest(unittest.TestCase):
             joined = "\n".join(violations)
             self.assertIn("undocumented.rs", joined)
             self.assertIn("logger::emit()", joined)
+            self.assertIn("eprint!/eprintln! is forbidden in logger.rs", joined)
             self.assertIn("zbus::Connection::system()", joined)
             self.assertIn("ad-hoc Tokio runtime", joined)
             self.assertIn("pure core module must not depend on GTK", joined)

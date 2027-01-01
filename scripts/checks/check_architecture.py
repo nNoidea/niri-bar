@@ -23,6 +23,7 @@ GTK_IMPORT_RE = re.compile(
 )
 
 RAW_LOGGER_EMIT_RE = re.compile(r"\blogger::emit\s*\(")
+LOGGER_EPRINT_RE = re.compile(r"\beprint(?:ln)?!\s*\(")
 SYSTEM_DBUS_RE = re.compile(r"\bzbus::Connection::system\s*\(")
 TOKIO_RUNTIME_RE = re.compile(
     r"\btokio::runtime::(?:Builder::new_(?:current_thread|multi_thread)|Runtime::new)\s*\("
@@ -72,6 +73,12 @@ def run(ctx: RepoContext) -> list[str]:
         if rel != "src/logger.rs" and RAW_LOGGER_EMIT_RE.search(code_no_strings):
             violations.append(
                 f"[architecture] {rel}: raw logger::emit() is forbidden outside src/logger.rs; use log_*! macros"
+            )
+
+        # No panicking eprint!/eprintln! in logger.rs (broken stderr would abort inside panic hook)
+        if rel == "src/logger.rs" and LOGGER_EPRINT_RE.search(prod_code):
+            violations.append(
+                f"[architecture] {rel}: eprint!/eprintln! is forbidden in logger.rs; use non-panicking writeln!(stderr)"
             )
 
         # Single shared system D-Bus connection

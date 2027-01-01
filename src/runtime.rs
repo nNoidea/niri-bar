@@ -14,7 +14,7 @@ fn runtime() -> &'static Runtime {
         match Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(1)
-            .thread_keep_alive(std::time::Duration::from_millis(50))
+            .thread_keep_alive(std::time::Duration::from_secs(30))
             .thread_name_fn(|| {
                 if THREAD_ID.fetch_add(1, Ordering::Relaxed) == 0 {
                     "niri-bar-tokio".to_string()

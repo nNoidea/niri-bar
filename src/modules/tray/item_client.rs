@@ -505,6 +505,28 @@ impl Drop for AbortOnDrop {
     }
 }
 
+fn drain_ready_signals(
+    stream: &mut Option<zbus::proxy::SignalStream<'static>>,
+    max_drain: usize,
+) -> Vec<zbus::Message> {
+    use futures_util::{FutureExt, StreamExt};
+    let mut drained = Vec::new();
+    let Some(s) = stream.as_mut() else {
+        return drained;
+    };
+    for _ in 0..max_drain {
+        match s.next().now_or_never() {
+            Some(Some(msg)) => drained.push(msg),
+            Some(None) => {
+                *stream = None;
+                break;
+            }
+            None => break,
+        }
+    }
+    drained
+}
+
 pub(super) async fn process_and_track_item(
     conn: Connection,
     bus_name: String,
@@ -514,16 +536,34 @@ pub(super) async fn process_and_track_item(
     subs_map: Arc<Mutex<Vec<async_channel::Sender<TrayEvent>>>>,
     registered_items: Arc<Mutex<HashSet<String>>>,
 ) {
-    let Some((item, sni_iface)) = fetch_item_properties(&conn, &bus_name, &object_path, true).await else {
+    // Subscribe to signals BEFORE fetching initial properties so updates
+    // emitted while the initial fetch is in flight are never lost.
+    let mut stream_sni = signal_stream(&conn, &bus_name, &object_path, "org.kde.StatusNotifierItem").await;
+    let mut stream_props = signal_stream(&conn, &bus_name, &object_path, "org.freedesktop.DBus.Properties").await;
+
+    let Some((mut item, sni_iface)) = fetch_item_properties(&conn, &bus_name, &object_path, true).await else {
         log_debug!("tray", "Ignoring unreachable or disconnected tray item: {key}");
         crate::util::lock(&registered_items).remove(&key);
         return;
     };
+    if sni_iface != "org.kde.StatusNotifierItem" {
+        stream_sni = signal_stream(&conn, &bus_name, &object_path, sni_iface).await;
+        if let Some((refetched, _)) = fetch_item_properties(&conn, &bus_name, &object_path, true).await {
+            item = refetched;
+        }
+    }
     if !crate::util::lock(&registered_items).contains(&key) {
         return;
     }
 
-    let menu = if let Some(ref m_path) = item.menu_path {
+    let mut current_menu_path = item.menu_path.clone();
+    let mut stream_menu = if let Some(ref m_path) = current_menu_path {
+        signal_stream(&conn, &bus_name, m_path, "com.canonical.dbusmenu").await
+    } else {
+        None
+    };
+
+    let menu = if let Some(ref m_path) = current_menu_path {
         fetch_menu_layout(&conn, &bus_name, m_path).await
     } else {
         None
@@ -543,27 +583,33 @@ pub(super) async fn process_and_track_item(
         item.menu_path
     );
 
-    let mut current_menu_path = item.menu_path.clone();
     crate::util::lock(&items_map).insert(key.clone(), (item.clone(), menu));
     TrayService::broadcast(&subs_map, TrayEvent::Add(key.clone(), Box::new(item.clone())));
-
-    let mut stream_sni = signal_stream(&conn, &bus_name, &object_path, sni_iface).await;
-    let mut stream_props = signal_stream(&conn, &bus_name, &object_path, "org.freedesktop.DBus.Properties").await;
-    let mut stream_menu = if let Some(ref m_path) = current_menu_path {
-        signal_stream(&conn, &bus_name, m_path, "com.canonical.dbusmenu").await
-    } else {
-        None
-    };
 
     let mut menu_retry = AbortOnDrop(None);
 
     while let Some(ev) = next_from_three_streams(&mut stream_sni, &mut stream_props, &mut stream_menu).await {
         match ev {
             ThreeStreamEvent::First(msg) => {
+                let mut fetch_pixmap = !matches!(
+                    msg.header().member().map(|m| m.as_str()).unwrap_or(""),
+                    "NewTitle" | "NewToolTip"
+                );
+                let mut drained = 0usize;
+                for extra in drain_ready_signals(&mut stream_sni, 64) {
+                    drained += 1;
+                    let extra_hdr = extra.header();
+                    let m = extra_hdr.member().map(|m| m.as_str()).unwrap_or("");
+                    if !matches!(m, "NewTitle" | "NewToolTip") {
+                        fetch_pixmap = true;
+                    }
+                }
                 let hdr = msg.header();
                 let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
-                log_debug!("tray", "Received SNI signal '{member}' for item {key}");
-                let fetch_pixmap = !matches!(member, "NewTitle" | "NewToolTip");
+                log_debug!(
+                    "tray",
+                    "Received SNI signal '{member}' (+{drained} coalesced) for item {key}"
+                );
                 if let Some(fresh) = refresh_item_and_broadcast(
                     &conn,
                     &bus_name,
@@ -588,7 +634,17 @@ pub(super) async fn process_and_track_item(
                 }
             }
             ThreeStreamEvent::Second(msg) => {
-                if msg.header().member().is_some_and(|m| m.as_str() == "PropertiesChanged") {
+                let mut saw_props_changed = msg.header().member().is_some_and(|m| m.as_str() == "PropertiesChanged");
+                for extra in drain_ready_signals(&mut stream_props, 64) {
+                    if extra
+                        .header()
+                        .member()
+                        .is_some_and(|m| m.as_str() == "PropertiesChanged")
+                    {
+                        saw_props_changed = true;
+                    }
+                }
+                if saw_props_changed {
                     log_debug!("tray", "Received PropertiesChanged for item {key}");
                     if let Some(fresh) =
                         refresh_item_and_broadcast(&conn, &bus_name, &object_path, &key, &items_map, &subs_map, true)
@@ -608,9 +664,15 @@ pub(super) async fn process_and_track_item(
                 }
             }
             ThreeStreamEvent::Third(msg) => {
-                let hdr = msg.header();
-                let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
-                if is_menu_layout_signal(member) {
+                let mut saw_layout = is_menu_layout_signal(msg.header().member().map(|m| m.as_str()).unwrap_or(""));
+                for extra in drain_ready_signals(&mut stream_menu, 64) {
+                    if is_menu_layout_signal(extra.header().member().map(|m| m.as_str()).unwrap_or("")) {
+                        saw_layout = true;
+                    }
+                }
+                if saw_layout {
+                    let hdr = msg.header();
+                    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
                     log_debug!("tray", "Received DBusMenu signal '{member}' for item {key}");
                     let m_path_opt = crate::util::lock(&items_map)
                         .get(&key)

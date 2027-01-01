@@ -114,8 +114,13 @@ impl VolumeModule {
 
                     match stream_res {
                         Ok(stream) => {
-                            fail_streak = 0;
-                            Self::run_pulse_session(stream, &worker_rx, &core_worker, &cfg, &st_worker).await;
+                            let connected =
+                                Self::run_pulse_session(stream, &worker_rx, &core_worker, &cfg, &st_worker).await;
+                            if connected {
+                                fail_streak = 0;
+                            } else {
+                                fail_streak = fail_streak.saturating_add(1);
+                            }
                         }
                         Err(e) => {
                             if fail_streak == 0 {
@@ -146,28 +151,33 @@ impl VolumeModule {
         }
     }
 
+    /// Returns `true` if the PulseAudio handshake succeeded.
     async fn run_pulse_session(
         stream: tokio::net::UnixStream,
         cmd_rx: &async_channel::Receiver<PulseAction>,
         core: &ModuleCore,
         cfg: &VolumeConfig,
         state: &Arc<Mutex<Option<VolumeState>>>,
-    ) {
+    ) -> bool {
         let mut session = tokio::select! {
             biased;
-            () = core.wait_stopped() => return,
+            () = core.wait_stopped() => return false,
             res = PulseSession::connect(stream) => match res {
                 Ok(s) => s,
                 Err(e) => {
                     log_debug!("volume", "PulseAudio handshake failed: {e}");
-                    return;
+                    return false;
                 }
             }
         };
 
+        // Drop commands queued while PulseAudio was down so stale scrolls/mutes
+        // are not replayed against a freshly reconnected server.
+        while cmd_rx.try_recv().is_ok() {}
+
         let init_fetch = tokio::select! {
             biased;
-            () = core.wait_stopped() => return,
+            () = core.wait_stopped() => return true,
             res = session.fetch_state() => res,
         };
         if let Ok((volume, is_muted, sink)) = init_fetch {
@@ -265,6 +275,7 @@ impl VolumeModule {
                 }
             }
         }
+        true
     }
 
     async fn refresh_and_apply(
@@ -1039,6 +1050,55 @@ mod tests {
             n("alsa_dp", "DisplayPort Monitor", None, None, None, None),
             SinkType::Hdmi
         );
+    }
+
+    #[test]
+    fn test_run_pulse_session_discards_stale_commands_and_reports_handshake() {
+        crate::runtime::handle().block_on(async move {
+            // 1. Handshake failure (peer closes immediately) returns false so caller backs off.
+            let (client_bad, server_bad) = tokio::net::UnixStream::pair().unwrap();
+            drop(server_bad);
+            let mod_bad = VolumeModule::new_with_worker(VolumeConfig::default(), false);
+            let ok_bad = VolumeModule::run_pulse_session(
+                client_bad,
+                &mod_bad.cmd_rx,
+                &mod_bad.core,
+                &mod_bad.config,
+                &mod_bad.state,
+            )
+            .await;
+            assert!(!ok_bad, "Failed handshake must return false");
+
+            // 2. Commands queued before reconnect are drained on connect and not replayed.
+            let (client_sock, server_sock) = tokio::net::UnixStream::pair().unwrap();
+            let saw_unmute = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server_task = crate::runtime::spawn(run_mock_pulse_server(
+                server_sock,
+                50,
+                true,
+                Some(Arc::clone(&saw_unmute)),
+            ));
+
+            let module = VolumeModule::new_with_worker(VolumeConfig::default(), false);
+            module.cmd_tx.try_send(PulseAction::SetMute(false)).unwrap();
+
+            let cmd_rx = module.cmd_rx.clone();
+            let core = module.core.clone();
+            let cfg = module.config.clone();
+            let st_worker = Arc::clone(&module.state);
+            let session_task = crate::runtime::spawn(async move {
+                VolumeModule::run_pulse_session(client_sock, &cmd_rx, &core, &cfg, &st_worker).await
+            });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                !saw_unmute.load(std::sync::atomic::Ordering::SeqCst),
+                "Stale command queued before reconnect must be discarded"
+            );
+            module.shutdown();
+            assert!(session_task.await.unwrap());
+            let _ = server_task.await;
+        });
     }
 
     #[test]

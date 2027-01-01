@@ -331,9 +331,20 @@ async fn run_tray_session(state: &SessionState, act_rx: &mut mpsc::Receiver<Acti
         log_warn!("tray", "Failed to register /StatusNotifierWatcher object: {}", e);
     }
 
+    // Use empty flags so we neither steal an existing watcher nor allow
+    // replacement, and instead queue politely to take over if it exits.
     for name in ["org.kde.StatusNotifierWatcher", "org.freedesktop.StatusNotifierWatcher"] {
-        if let Err(e) = conn.request_name(name).await {
-            log_warn!("tray", "Could not own {name}: {e}");
+        match conn
+            .request_name_with_flags(name, zbus::fdo::RequestNameFlags::empty())
+            .await
+        {
+            Ok(zbus::fdo::RequestNameReply::InQueue) => {
+                log_info!("tray", "Queued behind existing watcher for {name}");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log_warn!("tray", "Could not request {name}: {e}");
+            }
         }
     }
 

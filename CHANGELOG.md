@@ -6,6 +6,13 @@ Sections use two categories (omitting whichever has no entries, and omitting int
 - **New**: new features and noticeable user-facing improvements (such as lower memory usage or faster performance).
 - **Maintenance**: bug fixes, dependency updates, and internal hardening.
 
+## 0.6.3
+
+### Maintenance
+- Improved monitor matching and Niri config reloads: matched Wayland connector names before geometry/EDID heuristics to disambiguate identical or overlapping monitors, and refetched Niri outputs on `ConfigLoaded` events.
+- Improved icon, Bluetooth, network, tray, and volume reliability: expired negative `.desktop`/XDG icon cache hits after 30s so newly installed apps pick up icons without restarting (without rescanning on existing index hits), hid the network module until the first reading arrives and added WWAN (`gsm`/`cdma`/`ww*`) detection, reduced idle Bluetooth/network polling and Tokio blocking thread churn, subscribed to tray signals before initial fetches with burst coalescing and polite `StatusNotifierWatcher` queuing, and discarded stale volume commands queued while PulseAudio is disconnected while backing off on failed handshakes.
+- Prevented logger panics on closed/broken stderr by using non-panicking writes in `src/logger.rs`.
+
 ## 0.6.2
 
 ### Maintenance

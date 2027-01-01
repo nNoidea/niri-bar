@@ -89,7 +89,7 @@ impl AppState {
                     }
                 }
             }
-            Event::WorkspaceActiveWindowChanged { .. } | Event::Other => return false,
+            Event::WorkspaceActiveWindowChanged { .. } | Event::ConfigLoaded { .. } | Event::Other => return false,
             Event::WindowLayoutsChanged { changes } => {
                 for (win_id, layout) in changes {
                     if let Some(w) = self.windows.iter_mut().find(|w| w.id == win_id) {

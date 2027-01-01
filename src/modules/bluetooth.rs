@@ -59,7 +59,7 @@ impl BluetoothModule {
             Arc::clone(&last),
             DbusPollSpec {
                 tag: "bluetooth",
-                base_interval: Duration::from_secs(2),
+                base_interval: Duration::from_secs(10),
                 max_interval: Duration::from_secs(30),
                 fast_poll: Some(Arc::clone(&fast_poll)),
                 degraded_msg: "No Bluetooth adapter found; hiding module",
@@ -263,7 +263,7 @@ impl BluetoothModule {
         match state {
             BluetoothState::On | BluetoothState::Connected { .. } => Some(format!("{btctl} power off")),
             BluetoothState::Off | BluetoothState::Loading => {
-                Some(format!("{rfkill} unblock bluetooth && {btctl} power on"))
+                Some(format!("{rfkill} unblock bluetooth; {btctl} power on"))
             }
             BluetoothState::Absent => None,
         }
@@ -587,12 +587,12 @@ mod tests {
         assert!(!conn_cmd.contains("rfkill block"));
 
         let off_cmd = BluetoothModule::toggle_command_for_state(&BluetoothState::Off).expect("Off must toggle");
-        assert!(off_cmd.contains("unblock bluetooth"));
+        assert!(off_cmd.contains("rfkill") && off_cmd.contains("unblock bluetooth;"));
         assert!(off_cmd.contains("power on"));
 
         let load_cmd =
             BluetoothModule::toggle_command_for_state(&BluetoothState::Loading).expect("Loading must toggle");
-        assert!(load_cmd.contains("unblock bluetooth"));
+        assert!(load_cmd.contains("rfkill") && load_cmd.contains("unblock bluetooth;"));
         assert!(load_cmd.contains("power on"));
 
         assert_eq!(BluetoothModule::toggle_command_for_state(&BluetoothState::Absent), None);

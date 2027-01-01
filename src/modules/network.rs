@@ -15,11 +15,14 @@ pub enum NetworkType {
     Disconnected,
 }
 
+type NetworkSnapshot = (NetworkType, Option<String>);
+
 pub struct NetworkModule {
     config: NetworkConfig,
-    /// Last known raw state. Updated by the background worker; `current_state`
-    /// formats this cache so the GTK thread never does blocking D-Bus I/O.
-    last: Arc<Mutex<(NetworkType, Option<String>)>>,
+    /// Last known raw state (`None` until first reading arrives so startup
+    /// never fabricates a "Disconnected" flash). Updated by the background
+    /// worker; `current_state` formats this cache without D-Bus I/O.
+    last: Arc<Mutex<Option<NetworkSnapshot>>>,
     core: ModuleCore,
 }
 
@@ -85,31 +88,42 @@ fn is_virtual_interface(name: &str) -> bool {
         || name.starts_with("tun")
         || name.starts_with("tap")
         || name.starts_with("wg")
-        || name.starts_with("ww")
 }
 
 impl NetworkModule {
     pub fn new(config: NetworkConfig) -> Self {
+        Self::new_with_worker(config, true)
+    }
+
+    fn new_with_worker(config: NetworkConfig, start_worker: bool) -> Self {
         let core = ModuleCore::new();
         let cfg = config.clone();
-        let last: Arc<Mutex<(NetworkType, Option<String>)>> = Arc::new(Mutex::new((NetworkType::Disconnected, None)));
+        let last: Arc<Mutex<Option<NetworkSnapshot>>> = Arc::new(Mutex::new(None));
 
-        spawn_dbus_poller(
-            core.clone(),
-            Arc::clone(&last),
-            DbusPollSpec {
-                tag: "network",
-                base_interval: Duration::from_secs(3),
-                max_interval: Duration::from_secs(30),
-                fast_poll: None,
-                degraded_msg: "No usable source (NM down, /sys unreadable); backing off",
-                degraded_is_warn: true,
-                is_transitional: |_| false,
-            },
-            Self::subscribe_triggers,
-            Self::read_network_state_full,
-            move |(net_type, ssid), orient| Self::format_state_with_config(&cfg, net_type, ssid.as_deref(), orient),
-        );
+        if start_worker {
+            spawn_dbus_poller(
+                core.clone(),
+                Arc::clone(&last),
+                DbusPollSpec {
+                    tag: "network",
+                    base_interval: Duration::from_secs(10),
+                    max_interval: Duration::from_secs(30),
+                    fast_poll: None,
+                    degraded_msg: "No usable source (NM down, /sys unreadable); backing off",
+                    degraded_is_warn: true,
+                    is_transitional: |_| false,
+                },
+                Self::subscribe_triggers,
+                || async {
+                    let (state, healthy) = Self::read_network_state_full().await;
+                    (Some(state), healthy)
+                },
+                move |opt, orient| match opt {
+                    Some((net_type, ssid)) => Self::format_state_with_config(&cfg, net_type, ssid.as_deref(), orient),
+                    None => ModuleState::default(),
+                },
+            );
+        }
 
         Self { config, last, core }
     }
@@ -134,8 +148,9 @@ impl NetworkModule {
     }
 
     pub fn parse_nm_connection_type_and_id(conn_type: &str, id: &str) -> (NetworkType, Option<String>) {
-        if conn_type == "802-11-wireless" {
-            (NetworkType::Wifi, Some(id.to_string()))
+        if conn_type == "802-11-wireless" || conn_type == "gsm" || conn_type == "cdma" {
+            let label = (!id.is_empty()).then(|| id.to_string());
+            (NetworkType::Wifi, label)
         } else if conn_type == "802-3-ethernet" {
             (NetworkType::Ethernet, None)
         } else {
@@ -297,7 +312,7 @@ impl NetworkModule {
     /// State plus source health. Healthy when NetworkManager answers *or*
     /// any `/sys`/`/proc` source is readable — a legitimately offline machine
     /// (cable pulled, NM fine, files fine) stays healthy so cable events
-    /// keep their 3s responsiveness. Only "everything unreadable" backs off.
+    /// keep their normal polling responsiveness. Only "everything unreadable" backs off.
     async fn read_network_state_full() -> ((NetworkType, Option<String>), bool) {
         if let Some(state) = Self::read_network_state_dbus().await {
             return (state, true);
@@ -315,7 +330,10 @@ impl NetworkModule {
         // 1. Fallback: Determine the interface actively being used by the system for default routing
         if let Some(iface) = Self::get_active_default_interface(&mut sys_readable) {
             if !is_virtual_interface(&iface) {
-                if iface.starts_with("wl") || fs::metadata(format!("/sys/class/net/{iface}/wireless")).is_ok() {
+                if iface.starts_with("wl")
+                    || iface.starts_with("ww")
+                    || fs::metadata(format!("/sys/class/net/{iface}/wireless")).is_ok()
+                {
                     return ((NetworkType::Wifi, None), true);
                 } else if iface.starts_with("en")
                     || iface.starts_with("eth")
@@ -344,7 +362,7 @@ impl NetworkModule {
                 if operstate.trim() == "up" {
                     if name_str.starts_with("en") || name_str.starts_with("eth") {
                         eth_up = true;
-                    } else if name_str.starts_with("wl") {
+                    } else if name_str.starts_with("wl") || name_str.starts_with("ww") {
                         wifi_up = true;
                     }
                 }
@@ -413,8 +431,11 @@ impl BarModule for NetworkModule {
 
     fn current_state(&self, orientation: Orientation) -> ModuleState {
         // Lock-only: background worker owns D-Bus freshness (see `new`).
-        let (state, ssid) = crate::util::lock(&self.last).clone();
-        Self::format_state_with_config(&self.config, &state, ssid.as_deref(), orientation)
+        let guard = crate::util::lock(&self.last);
+        match guard.as_ref() {
+            Some((state, ssid)) => Self::format_state_with_config(&self.config, state, ssid.as_deref(), orientation),
+            None => ModuleState::default(),
+        }
     }
 
     fn core(&self) -> &ModuleCore {
@@ -483,16 +504,34 @@ mod tests {
         assert_eq!(eth_type, NetworkType::Ethernet);
         assert_eq!(no_ssid, None);
 
+        let (gsm_type, gsm_id) = NetworkModule::parse_nm_connection_type_and_id("gsm", "MobileData");
+        assert_eq!(gsm_type, NetworkType::Wifi);
+        assert_eq!(gsm_id.as_deref(), Some("MobileData"));
+
         let (disc_type, _) = NetworkModule::parse_nm_connection_type_and_id("unknown", "none");
         assert_eq!(disc_type, NetworkType::Disconnected);
     }
 
     #[test]
+    fn test_network_initial_state_before_fetch_is_hidden() {
+        let m = NetworkModule::new_with_worker(NetworkConfig::default(), false);
+        assert!(
+            m.current_state(Orientation::Vertical).text.is_none(),
+            "Network module must stay hidden until first reading arrives"
+        );
+    }
+
+    #[test]
     fn test_current_state_uses_cached_last() {
         // `current_state` must be lock-only (no D-Bus on GTK thread).
-        let m = NetworkModule::new(NetworkConfig::default());
-        let (t, s) = crate::util::lock(&m.last).clone();
-        let expected = NetworkModule::format_state_with_config(&m.config, &t, s.as_deref(), Orientation::Vertical);
+        let m = NetworkModule::new_with_worker(NetworkConfig::default(), false);
+        *crate::util::lock(&m.last) = Some((NetworkType::Wifi, Some("TestNet".to_string())));
+        let expected = NetworkModule::format_state_with_config(
+            &m.config,
+            &NetworkType::Wifi,
+            Some("TestNet"),
+            Orientation::Vertical,
+        );
         let got = m.current_state(Orientation::Vertical);
         assert_eq!(got.text, expected.text);
         assert_eq!(got.tooltip, expected.tooltip);

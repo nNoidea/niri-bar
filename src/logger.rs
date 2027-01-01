@@ -72,13 +72,18 @@ pub fn parse_debug_flag(rust_log: Option<&str>, niri_debug: Option<&str>) -> boo
     false
 }
 
+fn write_line_best_effort(writer: &mut impl Write, line: &str) {
+    let _ = writeln!(writer, "{line}");
+}
+
 /// Write a pre-formatted log line to stderr, file, and systemd journal.
 pub fn emit(level: &str, tag: &str, content: &str) {
     let ts = timestamp();
     let formatted = format_log_line(&ts, level, tag, content);
 
-    // 1. Output to stderr
-    eprintln!("{}", formatted);
+    // 1. Output to stderr (never use eprintln!: a closed/broken stderr would
+    //    panic inside the panic hook and abort the process).
+    write_line_best_effort(&mut std::io::stderr(), &formatted);
 
     // 2. Output to log file
     if let Ok(mut guard) = LOG_FILE.lock() {
@@ -164,7 +169,10 @@ fn open_log_file_at(log_path: &std::path::Path) -> Option<File> {
     // Refuse symlinks (same-user hijack → append to victim file).
     if let Ok(meta) = std::fs::symlink_metadata(log_path) {
         if meta.file_type().is_symlink() {
-            eprintln!("niri-bar: refusing to log to symlink {log_path:?}");
+            write_line_best_effort(
+                &mut std::io::stderr(),
+                &format!("niri-bar: refusing to log to symlink {log_path:?}"),
+            );
             return None;
         }
         if should_rotate_log(meta.len()) {
@@ -345,5 +353,20 @@ mod tests {
             open_log_file_at(&link_path).is_none(),
             "Symlink log target must be refused"
         );
+    }
+
+    #[test]
+    fn test_write_line_best_effort_ignores_broken_pipe() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // Must never panic when stderr is closed or broken.
+        write_line_best_effort(&mut FailingWriter, "fatal panic line");
     }
 }
